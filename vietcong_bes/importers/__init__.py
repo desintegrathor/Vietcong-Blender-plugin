@@ -108,9 +108,29 @@ class IMPORT_OT_stg(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
 
+class IMPORT_OT_manm(bpy.types.Operator):
+    """Import Vietcong MANM weapon animation file"""
+    bl_idname = "import_anim.manm"
+    bl_label = "Import MANM Animation"
+    bl_description = "Import Vietcong MANM weapon animation to armature"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    filter_glob: bpy.props.StringProperty(default="*.manm;*.MANM", options={'HIDDEN'})
+
+    def execute(self, context):
+        from .manm_importer import import_manm
+        return import_manm(context, self.filepath)
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+
 classes = [
     IMPORT_OT_bes,
     IMPORT_OT_stg,
+    IMPORT_OT_manm,
 ]
 
 

@@ -475,7 +475,7 @@ class BESImporter:
 
         if tex_path:
             try:
-                image = bpy.data.images.load(tex_path)
+                image = self._load_image(tex_path)
 
                 tex_node = nodes.new('ShaderNodeTexImage')
                 tex_node.image = image
@@ -521,7 +521,7 @@ class BESImporter:
             return
 
         try:
-            image = bpy.data.images.load(tex_path)
+            image = self._load_image(tex_path)
 
             # Create texture node
             tex_node = nodes.new('ShaderNodeTexImage')
@@ -580,7 +580,7 @@ class BESImporter:
 
         if tex_path:
             try:
-                image = bpy.data.images.load(tex_path)
+                image = self._load_image(tex_path)
 
                 tex_node = nodes.new('ShaderNodeTexImage')
                 tex_node.image = image
@@ -598,7 +598,26 @@ class BESImporter:
                 links.new(tex_node.outputs['Color'], principled.inputs['Alpha'])
 
             except Exception as e:
-                print(f"Failed to load opacity texture {tex_path}: {e}")
+                if not tex_path.lower().endswith('.dds'):
+                    print(f"Failed to load opacity texture {tex_path}: {e}")
+
+    @staticmethod
+    def _load_image(tex_path: str) -> bpy.types.Image:
+        """Load a texture file and neutralise Blender's DDS enum warnings.
+
+        Blender 4.x can decode DDS via OIIO but stores an internal file_format
+        ID (29) that isn't exposed in the Python enum, so every UI property
+        refresh spams `bpy.rna WARNING current value '29' matches no enum`.
+        Overriding file_format to 'PNG' after load keeps the pixel data intact
+        (image is already decoded in-memory) and silences the warnings.
+        """
+        image = bpy.data.images.load(tex_path)
+        if tex_path.lower().endswith('.dds'):
+            try:
+                image.file_format = 'PNG'
+            except (TypeError, AttributeError, RuntimeError):
+                pass
+        return image
 
     def _find_texture(self, filename: str) -> Optional[str]:
         """Find texture file with intelligent path resolution.
@@ -619,7 +638,11 @@ class BESImporter:
             return None
 
         base_name = os.path.splitext(filename)[0]
-        extensions = ['.dds', '.DDS', '.tga', '.TGA', '.bmp', '.BMP', '.png', '.PNG', '.jpg', '.JPG']
+        # DDS first — Vietcong ships game assets as DXT-compressed DDS and Blender
+        # 4.x loads them natively via OIIO (DXT1/3/5 supported). Falls through to
+        # TGA/BMP/PNG/JPG if a user has converted assets or DDS load fails.
+        extensions = ['.dds', '.DDS',
+                      '.tga', '.TGA', '.bmp', '.BMP', '.png', '.PNG', '.jpg', '.JPG']
 
         model_dir = os.path.dirname(self.bes_file.filepath)
 
@@ -1144,64 +1167,239 @@ class BESImporter:
     def _import_skeleton_flat(self, skeleton: BESSkeleton):
         """Import skeletal bone parts with armature.
 
-        Creates an armature with bones and mesh objects with Armature modifier.
+        Creates armature with bone joint positions parsed from BES binary data.
+        The BES file embeds bone transforms as name + 12 floats at known offsets.
+        Format per bone: name(null-term) + [0.0, X, Z, Y, 0,0,0,0, 0,0, 1.0, 0.0]
+        where X,Z,Y are local offsets relative to parent in centimetres (Y-up).
 
         Args:
             skeleton: BES skeleton data
         """
-        import math
-        from mathutils import Euler, Vector
+        import struct
+        from mathutils import Vector
+        from ..core.bone_hierarchy import (
+            BES_BONE_INDEX_TO_NAME, ISKE_BONE_PARENTS,
+        )
 
         # Create armature
         armature = bpy.data.armatures.new(skeleton.name)
         arm_obj = bpy.data.objects.new(skeleton.name, armature)
         self.context.collection.objects.link(arm_obj)
         self.context.view_layer.objects.active = arm_obj
-
-        # Store original skeleton name for export (Blender may rename with .001 suffix)
         arm_obj['bes_skeleton_name'] = skeleton.name
 
-        # BES skeletal models use Z-up coordinate system (same as Blender)
-        # No armature rotation needed - vertices are already in world space
+        # Parse bone transforms from BES binary data.
+        # Search for engine bone names followed by 12 floats.
+        ENGINE_BONES = [
+            'Hips', 'LeftHip', 'LeftKnee', 'LeftAnkle', 'LFoot',
+            'RightHip', 'RightKnee', 'RightAnkle', 'RFoot',
+            'Chest', 'LeftCollar', 'LeftShoulder', 'LeftElbow', 'LeftWrist',
+            'RightCollar', 'RightShoulder', 'RightElbow', 'RightWrist',
+            'Neck', 'Head',
+        ]
+
+        # Engine hierarchy (no Chest2 in engine — arms/neck attach to Chest)
+        ENGINE_PARENTS = {
+            'Hips': None, 'LeftHip': 'Hips', 'LeftKnee': 'LeftHip',
+            'LeftAnkle': 'LeftKnee', 'LFoot': 'LeftAnkle',
+            'RightHip': 'Hips', 'RightKnee': 'RightHip',
+            'RightAnkle': 'RightKnee', 'RFoot': 'RightAnkle',
+            'Chest': 'Hips',
+            'LeftCollar': 'Chest', 'LeftShoulder': 'LeftCollar',
+            'LeftElbow': 'LeftShoulder', 'LeftWrist': 'LeftElbow',
+            'RightCollar': 'Chest', 'RightShoulder': 'RightCollar',
+            'RightElbow': 'RightShoulder', 'RightWrist': 'RightElbow',
+            'Neck': 'Chest', 'Head': 'Neck',
+        }
+
+        # Remove mesh duplicates created by _import_node. For v0005 skeletal
+        # models, _import_node creates tree-based copies of each bone_part
+        # mesh (no vertex groups), then bone_parts recreate them with XYZB
+        # weights — Blender then renames to "name.001" because the original
+        # still exists. That pollutes the scene and confuses debugging
+        # (weights appear only on .001, picking the non-suffixed mesh shows
+        # an undeformed, weightless copy).
+        bone_part_names = {bp.name for bp in skeleton.bone_parts}
+        _removed = []
+        for obj in list(self.context.scene.objects):
+            if obj.type == 'MESH' and obj.name in bone_part_names:
+                _removed.append(obj.name)
+                mesh_data = obj.data
+                bpy.data.objects.remove(obj, do_unlink=True)
+                if mesh_data and mesh_data.users == 0:
+                    bpy.data.meshes.remove(mesh_data)
+        if _removed:
+            print(f"[BES] Removed {len(_removed)} mesh duplicates before bone_part import: {_removed[:5]}{'...' if len(_removed) > 5 else ''}")
+
+        # Read raw BES file to find bone transforms
+        print(f"[BES] _import_skeleton_flat called for '{skeleton.name}' from '{self.bes_file.filepath}'")
+        bone_local_yup_cm = {}  # bone_name -> (X, Y_up, Z_fwd) in cm
+        raw = None  # keep accessible outside the try block for tip-bone parsing below
+        try:
+            with open(self.bes_file.filepath, 'rb') as f:
+                raw = f.read()
+
+            for bone_name in ENGINE_BONES:
+                pattern = bone_name.encode('ascii') + b'\x00'
+                pos = raw.find(pattern)
+                while pos >= 0:
+                    after = pos + len(pattern)
+                    if after + 48 <= len(raw):
+                        floats = struct.unpack_from('<12f', raw, after)
+                        # Validate: pattern is [0.0, ?, ?, ?, 0,0,0,0, 0,0, 1.0, 0.0]
+                        if (abs(floats[0]) < 0.001 and
+                            abs(floats[10] - 1.0) < 0.01 and
+                            abs(floats[11]) < 0.01 and
+                            all(abs(floats[i]) < 0.001 for i in (4, 5, 6, 7, 8, 9))):
+                            # Format: [0.0, X, Z_fwd, Y_up, zeros..., 1.0, 0.0]
+                            x_right = floats[1]
+                            z_fwd = floats[2]
+                            y_up = floats[3]
+                            bone_local_yup_cm[bone_name] = (x_right, y_up, z_fwd)
+                            break
+                    pos = raw.find(pattern, pos + 1)
+        except Exception as e:
+            print(f"Warning: Could not parse bone transforms from BES: {e}")
+
+        # Accumulate world positions in Y-up cm
+        bone_world_yup_cm = {}
+
+        def get_world(name):
+            if name in bone_world_yup_cm:
+                return bone_world_yup_cm[name]
+            local = bone_local_yup_cm.get(name, (0, 0, 0))
+            parent = ENGINE_PARENTS.get(name)
+            if parent:
+                pw = get_world(parent)
+                bone_world_yup_cm[name] = (
+                    pw[0] + local[0],
+                    pw[1] + local[1],
+                    pw[2] + local[2],
+                )
+            else:
+                bone_world_yup_cm[name] = local
+            return bone_world_yup_cm[name]
+
+        for name in ENGINE_BONES:
+            get_world(name)
+
+        # Convert BES raw units to Blender meters via engine scale (1/103.45).
+        BES_SCALE = 1.0 / 103.45
+        # Engine is Z-up RH (verified via game.dll gravity + logs.dll FK trace).
+        bone_blender_pos = {}
+        for name, (x, y_up, z_fwd) in bone_world_yup_cm.items():
+            bone_blender_pos[name] = Vector((x * BES_SCALE, z_fwd * BES_SCALE, y_up * BES_SCALE))
+
+        # Derived bones (End_Site tip bones — engine identifies by index, no
+        # dedicated rotation track). Chest2 REMOVED — engine has no such bone.
+        #
+        # PHASE 1 FIX (2026-04-17): parse REAL tip positions from BES
+        # SKELETON_NODE chunks instead of hardcoded offsets. The hardcoded
+        # values were approximations (e.g. HeadTop at +10cm when real is
+        # +17.5cm), which caused visible gaps between 0A_head mesh and body
+        # during animations — empirically verified via SKELETON_NODE descriptor
+        # analysis showing head mesh verts are engine-weighted to HeadTop
+        # (End_Site under Head), not Head.
+        END_SITE_TO_CANONICAL = {
+            'LFoot': 'LToeNub',
+            'RFoot': 'RToeNub',
+            'LeftWrist': 'LeftFingers',
+            'RightWrist': 'RightFingers',
+            'Head': 'HeadTop',
+        }
+        parsed_bone_positions = {}  # canonical_name -> Vector (world position)
+        try:
+            if raw is None:
+                raise RuntimeError("raw BES data not loaded")
+            from ..core.skeleton_node_parser import parse_skeleton_from_raw
+            payload_bytes = self._extract_skeleton_payload(raw)
+            if payload_bytes is not None:
+                _, file_bones = parse_skeleton_from_raw(payload_bytes)
+                # Walk in DFS order tracking parent canonical names to
+                # disambiguate the 5 End_Site entries by their parent, and
+                # capture non-standard bones (e.g. Weapon) that byte-search
+                # doesn't find.
+                canonical_at_depth = []
+                for fb in file_bones:
+                    canonical_at_depth = canonical_at_depth[:fb.depth]
+                    parent_cname = canonical_at_depth[-1] if canonical_at_depth else None
+                    if fb.name == 'End_Site':
+                        cname = END_SITE_TO_CANONICAL.get(parent_cname)
+                    else:
+                        cname = fb.name
+                    if cname is not None:
+                        m = fb.m_rest
+                        parsed_bone_positions[cname] = Vector((m[3][0], m[3][1], m[3][2]))
+                        canonical_at_depth.append(cname)
+                    else:
+                        canonical_at_depth.append(fb.name)
+        except Exception as e:
+            print(f"[BES] WARN: SKELETON_NODE parse failed, tip positions will use hardcoded offsets: {e}")
+
+        # Apply parsed positions for TIP bones (overrides hardcoded offsets).
+        HARDCODED_TIPS = [
+            ('LToeNub', 'LFoot', Vector((0, -0.05, 0))),
+            ('RToeNub', 'RFoot', Vector((0, -0.05, 0))),
+            ('LeftFingers', 'LeftWrist', Vector((0.08, 0, 0))),
+            ('RightFingers', 'RightWrist', Vector((-0.08, 0, 0))),
+            ('HeadTop', 'Head', Vector((0, 0, 0.1))),
+        ]
+        for child, parent, offset in HARDCODED_TIPS:
+            if child in parsed_bone_positions:
+                bone_blender_pos[child] = parsed_bone_positions[child]
+                print(f"[BES]   {child}: parsed position {tuple(round(v, 4) for v in parsed_bone_positions[child])}")
+            elif parent in bone_blender_pos:
+                bone_blender_pos[child] = bone_blender_pos[parent] + offset
+                print(f"[BES]   {child}: HARDCODED fallback at {tuple(round(v, 4) for v in bone_blender_pos[child])}")
+
+        # Apply parsed Weapon position (byte-search doesn't include Weapon in
+        # ENGINE_BONES list, so without this it defaults to origin).
+        if 'Weapon' in parsed_bone_positions:
+            bone_blender_pos['Weapon'] = parsed_bone_positions['Weapon']
+            print(f"[BES]   Weapon: parsed position {tuple(round(v, 4) for v in parsed_bone_positions['Weapon'])}")
 
         # Enter edit mode to create bones
         bpy.ops.object.mode_set(mode='EDIT')
-
-        # Create one bone per unique body part (use LOD 0, damage A only for bones)
-        bone_positions = {}  # Store bone head/tail positions
         created_bones = {}
 
-        for bone_part in skeleton.bone_parts:
-            # Only create bones for LOD 0, damage state A (highest quality)
-            if bone_part.lod_level != 0 or bone_part.damage_state != 'A':
-                continue
+        for bes_idx in sorted(BES_BONE_INDEX_TO_NAME.keys()):
+            bone_name = BES_BONE_INDEX_TO_NAME[bes_idx]
+            head = bone_blender_pos.get(bone_name, Vector((0, 0, 0)))
 
-            bone_name = bone_part.body_part
-            if bone_name in created_bones:
-                continue
+            edit_bone = armature.edit_bones.new(bone_name)
+            edit_bone.head = head
+            edit_bone.tail = Vector((head.x, head.y, head.z + 0.05))
+            created_bones[bone_name] = edit_bone
 
-            # Calculate bone position from mesh center
-            if bone_part.meshes:
-                positions = []
-                for mesh in bone_part.meshes:
-                    for vert in mesh.vertices:
-                        positions.append(vert.position)
+        # Set parent relationships
+        for bone_name, edit_bone in created_bones.items():
+            parent_name = ISKE_BONE_PARENTS.get(bone_name)
+            if parent_name and parent_name in created_bones:
+                edit_bone.parent = created_bones[parent_name]
+                edit_bone.use_connect = False
 
-                if positions:
-                    # Calculate center of mesh vertices
-                    cx = sum(p[0] for p in positions) / len(positions)
-                    cy = sum(p[1] for p in positions) / len(positions)
-                    cz = sum(p[2] for p in positions) / len(positions)
+        # Bone tails all point +Y world with fixed length to force IDENTITY rest
+        # rotation for every bone. Verified via IDA disassembly (logs.dll) + BES
+        # SKELETON_NODE chunk probe: engine stores rest matrices with identity
+        # rotation — only translation differs per bone. If we let tails point
+        # toward child joints (the usual Blender convention), each bone's
+        # matrix_local gains a head→tail rotation relative to its parent, and
+        # applying the file-authored local quaternion on top produces a
+        # different visible rotation per bone — visible as the "rigid board
+        # rocking" in breathing animations. Identity rest makes the file quat's
+        # local interpretation match what the engine expects.
+        # See HANDOFF §2, §11, §13.
+        # ALL bone tails +Y world with fixed length → IDENTITY rest rotation.
+        # No per-bone tail targets (ankle→foot etc.) — those create non-identity
+        # rest rotations that cause deformed feet during animation playback.
+        # See HANDOFF §2, §11, §13.
+        TAIL_LENGTH = 0.05
+        for bone_name, edit_bone in created_bones.items():
+            edit_bone.tail = edit_bone.head + Vector((0.0, TAIL_LENGTH, 0.0))
 
-                    # Use raw coordinates (BES uses Z-up like Blender)
-                    head = Vector((cx, cy, cz))
-                    tail = Vector((cx, cy, cz + 0.1))  # Small offset for bone length
-
-                    edit_bone = armature.edit_bones.new(bone_name)
-                    edit_bone.head = head
-                    edit_bone.tail = tail
-                    created_bones[bone_name] = edit_bone
-                    bone_positions[bone_name] = head
+        print(f"[BES] Created {len(created_bones)} bones:")
+        for bn, eb in created_bones.items():
+            print(f"[BES]   {bn}: head=({eb.head.x:.4f},{eb.head.y:.4f},{eb.head.z:.4f}) tail=({eb.tail.x:.4f},{eb.tail.y:.4f},{eb.tail.z:.4f})")
 
         bpy.ops.object.mode_set(mode='OBJECT')
 
@@ -1223,13 +1421,97 @@ class BESImporter:
                 mod = obj.modifiers.new(name="Armature", type='ARMATURE')
                 mod.object = arm_obj
 
-                # Create vertex group for this bone part's body part
-                bone_name = bone_part.body_part
-                if bone_name in created_bones:
-                    if bone_name not in obj.vertex_groups:
-                        vg = obj.vertex_groups.new(name=bone_name)
-                        # Add all vertices with weight 1.0
-                        vg.add(list(range(len(obj.data.vertices))), 1.0, 'REPLACE')
+                # Vertex groups are already created per bone index
+                # in _create_bone_mesh_object with proper weights.
+                # No additional body-part-level assignment needed.
+
+        # Post-import cleanup — replicate what Create Biped Armature did:
+
+        # Remove old body-part bones (bodyback, bodyfront, head, leftarm, etc.)
+        # These come from ISKE nodes and have vertex groups that conflict with
+        # the canonical bone names (e.g. lowercase "head" vs "Head").
+        old_bp_names = ['bodyback', 'bodyfront', 'head', 'leftarm', 'rightarm',
+                        'leftleg', 'rightleg']
+        bpy.ops.object.mode_set(mode='EDIT')
+        for bp in old_bp_names:
+            if bp in armature.edit_bones:
+                armature.edit_bones.remove(armature.edit_bones[bp])
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Body-part fallback: meshes without per-vertex bone weights get
+        # assigned entirely to one bone based on their name. Without this,
+        # the head mesh (and others) have no vertex groups for any biped bone
+        # and stay frozen in T-pose during animation.
+        # Head mesh descriptor weights are parent-shifted to match the
+        # engine palette formula (palette[slot] = parent_deform). The
+        # descriptor skinning in _apply_descriptor_skinning_head applies
+        # per-vertex parent-shift. This rigid fallback uses 'Head' which
+        # is parent_shift(HeadTop) — most head verts follow HeadTop.
+        BODYPART_TO_BONE = {
+            'head': 'Head',
+            '0a_head': 'Head', '0b_head': 'Head', '0c_head': 'Head',
+            '1a_head': 'Head', '1b_head': 'Head', '1c_head': 'Head',
+            '2a_head': 'Head', '2b_head': 'Head', '2c_head': 'Head',
+            'bodyback': 'Chest', 'bodyfront': 'Chest',
+            'leftleg': 'LeftHip', 'rightleg': 'RightHip',
+            'leftarm': 'LeftShoulder', 'rightarm': 'RightShoulder',
+        }
+        bone_names = set(b.name for b in armature.bones)
+        children = [o for o in self.context.scene.objects
+                    if o.parent == arm_obj and o.type == 'MESH']
+        for obj in children:
+            # Check if mesh has any vertex groups matching biped bones
+            has_biped_weights = any(vg.name in bone_names for vg in obj.vertex_groups)
+            if not has_biped_weights:
+                # Try body-part name mapping
+                obj_lower = obj.name.lower()
+                target_bone = None
+                for bp_key, bp_bone in BODYPART_TO_BONE.items():
+                    if bp_key in obj_lower:
+                        target_bone = bp_bone
+                        break
+                if target_bone and target_bone not in bone_names:
+                    print(f"[BES] {obj.name}: {target_bone} bone not in armature, skipping")
+                    target_bone = None
+
+                # PHASE 2: for head meshes, replace the rigid body-part fallback
+                # with SKELETON_NODE descriptor-based per-vertex weights. Engine
+                # stores head skinning as inverse-encoded (smk, mid, indices,
+                # weights) descriptors that split the head mesh: ~92% of verts
+                # follow HeadTop (End_Site<Head>), ~5% Head bone for jaw/chin,
+                # ~3% Neck bone for the neck stump. This smooth blend is what
+                # closes the gap at the throat during animations.
+                applied_desc = False
+                is_head_mesh = 'head' in obj_lower and 'bodyback' not in obj_lower and 'bodyfront' not in obj_lower
+                if is_head_mesh and target_bone == 'Head':
+                    try:
+                        applied_desc = self._apply_descriptor_skinning_head(obj, arm_obj)
+                    except Exception as e:
+                        print(f"[BES] {obj.name}: descriptor skinning failed, using rigid Head: {e}")
+                        applied_desc = False
+
+                if not applied_desc and target_bone and target_bone in bone_names:
+                    if target_bone not in obj.vertex_groups:
+                        obj.vertex_groups.new(name=target_bone)
+                    vg = obj.vertex_groups[target_bone]
+                    all_verts = list(range(len(obj.data.vertices)))
+                    vg.add(all_verts, 1.0, 'REPLACE')
+                    print(f"[BES] Body-part fallback: {obj.name} -> {target_bone} ({len(all_verts)} verts)")
+
+        # Remove orphan vertex groups (not matching any bone in armature)
+        for obj in children:
+            for vg in list(obj.vertex_groups):
+                if vg.name not in bone_names:
+                    obj.vertex_groups.remove(vg)
+
+        # Hide duplicate meshes parented under EMPTY Skeleton Object
+        for obj in self.context.scene.objects:
+            if obj.type == 'MESH' and obj.parent and obj.parent.type == 'EMPTY':
+                if 'Skeleton' in obj.parent.name:
+                    obj.hide_viewport = True
+                    obj.hide_render = True
+
+        print(f"[BES] Skeleton imported — run Create Biped Armature to enable animations")
 
     def _collect_iske_bone_names(self) -> list:
         """Collect bone names from ISKE nodes in scene tree.
@@ -1268,6 +1550,317 @@ class BESImporter:
             traverse(self.bes_file.root_node)
 
         return transforms
+
+    def _apply_descriptor_skinning_head(self, mesh_obj, arm_obj) -> bool:
+        """Apply SKELETON_NODE descriptor-based skinning to a head mesh.
+
+        Returns True if descriptors matched and weights were applied, False if
+        the caller should use the rigid HeadTop fallback instead.
+
+        Algorithm:
+          1. Parse raw BES to extract all per-bone descriptors.
+          2. Aggregate by (sub_mesh_key, mesh_id).
+          3. For each sub_mesh_key, COMBINE all its mid values (Blender merges
+             BES sub-meshes into one mesh object in order, so target_vc may
+             equal sum of per-mid vcs).
+          4. Prefer smks whose dominant bone is HeadTop/Head/Neck (head-region
+             bones) to disambiguate from other meshes with same total vc.
+          5. Apply weights with per-mid offset: mid=0 verts at [0..vc0],
+             mid=1 verts at [vc0..vc0+vc1], etc.
+        """
+        from collections import defaultdict
+
+        try:
+            with open(self.bes_file.filepath, 'rb') as f:
+                raw = f.read()
+        except Exception as e:
+            print(f"[BES]   descriptor skin: can't re-read BES: {e}")
+            return False
+
+        payload = self._extract_skeleton_payload(raw)
+        if payload is None:
+            return False
+        bones = self._parse_skeleton_node_descriptors(payload)
+        if not bones:
+            return False
+
+        target_vc = len(mesh_obj.data.vertices)
+        HEAD_BONES = {'HeadTop', 'Head', 'Neck'}
+        arm_bone_names = set(b.name for b in arm_obj.data.bones)
+
+        # Aggregate descriptors by (smk, mid).
+        # Dedupe across repeated bone entries — the tree walker could
+        # double-visit a chunk under some edge cases; guard against that.
+        agg = defaultdict(lambda: {
+            'max_idx': -1,
+            'bone_weight_totals': defaultdict(float),
+            'contribs': [],   # list of (bone_canonical, indices, weights)
+            'seen_sources': set(),  # (bone_canonical, smk, mid, first_idx, count)
+        })
+        bone_count = 0
+        for b in bones:
+            bone_count += 1
+            bc = b['bone_name_canonical']
+            for d in b['descriptors']:
+                key = (d['sub_mesh_key'], d['mesh_id'])
+                entry = agg[key]
+                # Signature to dedupe: bone + first/last index + count
+                if d['count'] > 0:
+                    sig = (bc, d['count'], d['indices'][0] & 0xFFFF, d['indices'][-1] & 0xFFFF)
+                else:
+                    sig = (bc, 0, 0, 0)
+                if sig in entry['seen_sources']:
+                    continue  # skip duplicate
+                entry['seen_sources'].add(sig)
+                for i, w in zip(d['indices'], d['weights']):
+                    if i > entry['max_idx']:
+                        entry['max_idx'] = i
+                    entry['bone_weight_totals'][bc] += abs(w)
+                entry['contribs'].append((bc, list(d['indices']), list(d['weights'])))
+        print(f"[BES]   descriptor skin: parsed {bone_count} bone chunks")
+
+        # Group by smk: map smk → sorted list of (mid, vc, entry)
+        smk_groups = defaultdict(list)
+        for (smk, mid), entry in agg.items():
+            vc = entry['max_idx'] + 1
+            smk_groups[smk].append((mid, vc, entry))
+        for smk in smk_groups:
+            smk_groups[smk].sort(key=lambda x: x[0])  # sort by mid
+
+        # Find smks whose SUM of per-mid vcs == target_vc (handles multi-submesh meshes).
+        candidates = []
+        for smk, mid_list in smk_groups.items():
+            total_vc = sum(vc for _, vc, _ in mid_list)
+            if total_vc != target_vc:
+                continue
+            # Sum head-bone share across all mids
+            total_w = 0.0; head_w = 0.0
+            for _, _, entry in mid_list:
+                for bc, w in entry['bone_weight_totals'].items():
+                    total_w += w
+                    if bc in HEAD_BONES:
+                        head_w += w
+            head_share = head_w / total_w if total_w > 0 else 0
+            candidates.append((smk, mid_list, head_share, total_w))
+
+        if not candidates:
+            print(f"[BES]   descriptor skin: no smk (summed across mids) matches vc={target_vc}")
+            return False
+
+        # Pick smk with highest head share.
+        candidates.sort(key=lambda x: -x[2])
+        chosen_smk, chosen_mid_list, head_share, _ = candidates[0]
+        if head_share < 0.5:
+            print(f"[BES]   descriptor skin: best candidate smk={chosen_smk} has only "
+                  f"{head_share:.1%} head-bone share — rejecting")
+            return False
+
+        # Build per-vertex weight map with mid offsets.
+        # Apply universal parent-shift: engine palette[slot] = parent_deform
+        # for ALL bones. Descriptor canonical names map to engine slots, so
+        # each must be shifted to its parent to match what the palette does.
+        from ..core.bone_hierarchy import ISKE_BONE_PARENTS
+        def parent_shift(bone_name):
+            parent = ISKE_BONE_PARENTS.get(bone_name)
+            return parent if parent else bone_name
+
+        vert_weights = defaultdict(list)
+        offset = 0
+        for mid, vc, entry in chosen_mid_list:
+            for bone_cname, indices, weights in entry['contribs']:
+                if bone_cname is None:
+                    continue
+                shifted = parent_shift(bone_cname)
+                if shifted not in arm_bone_names:
+                    continue
+                for i, w in zip(indices, weights):
+                    blender_vi = offset + i
+                    if 0 <= blender_vi < target_vc and abs(w) > 0.001:
+                        vert_weights[blender_vi].append((shifted, w))
+            offset += vc
+
+        # Clear existing vertex groups on this mesh (replace fallback-assigned).
+        for vg in list(mesh_obj.vertex_groups):
+            mesh_obj.vertex_groups.remove(vg)
+
+        # Apply weights.
+        bone_usage_stats = defaultdict(int)
+        for vi, contribs in vert_weights.items():
+            for bone_name, w in contribs:
+                if bone_name not in mesh_obj.vertex_groups:
+                    mesh_obj.vertex_groups.new(name=bone_name)
+                mesh_obj.vertex_groups[bone_name].add([vi], w, 'ADD')
+                bone_usage_stats[bone_name] += 1
+
+        stats = ", ".join(f"{n}={c}" for n, c in sorted(bone_usage_stats.items(), key=lambda x: -x[1]))
+        mid_str = "+".join(f"mid{m}(vc={vc})" for m, vc, _ in chosen_mid_list)
+        print(f"[BES] Descriptor skinning: {mesh_obj.name} smk={chosen_smk} [{mid_str}] "
+              f"head_share={head_share:.1%}  verts_weighted={len(vert_weights)}/{target_vc}  {stats}")
+
+        # DIAG: report intended weights for key seam verts
+        for diag_vi in (87, 200, 205, 141):
+            intended = vert_weights.get(diag_vi, [])
+            intended_s = " ".join(f"{b}={w:.3f}" for b, w in intended) or "(none)"
+            actual = []
+            if diag_vi < len(mesh_obj.data.vertices):
+                for g in mesh_obj.data.vertices[diag_vi].groups:
+                    actual.append((mesh_obj.vertex_groups[g.group].name, g.weight))
+            actual_s = " ".join(f"{n}={w:.3f}" for n, w in actual) or "(none)"
+            print(f"[BES]   DIAG {mesh_obj.name}[v{diag_vi}]  intended=[{intended_s}]  actual=[{actual_s}]")
+        return True
+
+    @staticmethod
+    def _parse_skeleton_node_descriptors(payload: bytes):
+        """Walk the SKELETON (0x51) payload and extract per-bone mesh-group
+        descriptors (the engine's inverse-encoded skinning data).
+
+        Returns: list of dicts: {bone_name, parent_cname, descriptors: [...]}
+        where each descriptor has (sub_mesh_key, mesh_id, count, indices, weights).
+
+        Format per descriptor (verified empirically, see
+        project_skinning_re_solved memory):
+            uint32_t sub_mesh_key;      # v48 — DFS pre-order node index
+            uint32_t mesh_id;           # v68 — sub-selector (often 0)
+            uint32_t count_and_flag;    # high bit = format flag; low 31 = count
+            uint32_t vertex_indices[count];   # low 16 bits = vertex index in mesh
+            float    weights[count];
+            # Descriptors end when next 0x52 child chunk begins or chunk ends.
+        """
+        import struct
+
+        # End_Site nodes map to tip bones (HeadTop, LToeNub, LeftFingers,
+        # RightFingers). We keep their true canonical name here; the
+        # parent-shift in _apply_descriptor_skinning_head handles the
+        # palette-level remap (HeadTop→Head, Head→Neck, etc.).
+        def find_first_child_0x52(start, end):
+            off = start
+            while off + 16 <= end:
+                t = struct.unpack_from('<I', payload, off)[0]
+                if t != 0x52:
+                    off += 1; continue
+                s = struct.unpack_from('<I', payload, off + 4)[0]
+                if s < 184 or off + s > end:
+                    off += 1; continue
+                nlen = struct.unpack_from('<I', payload, off + 12)[0]
+                if nlen == 0 or nlen > 64 or off + 16 + nlen > end:
+                    off += 1; continue
+                nm = payload[off + 16:off + 16 + nlen]
+                if not all((32 <= b < 128) or b == 0 for b in nm):
+                    off += 1; continue
+                return off
+            return end
+
+        def parse_descriptor_region(start, end):
+            out = []
+            off = start
+            while off + 12 <= end:
+                smk = struct.unpack_from('<I', payload, off)[0]
+                mid = struct.unpack_from('<I', payload, off + 4)[0]
+                caf = struct.unpack_from('<I', payload, off + 8)[0]
+                count = caf & 0x7FFFFFFF
+                if count == 0 or count > 100000:
+                    break
+                size = 12 + 8 * count
+                if off + size > end:
+                    break
+                indices = struct.unpack_from('<' + 'I' * count, payload, off + 12)
+                weights = struct.unpack_from('<' + 'f' * count, payload, off + 12 + 4 * count)
+                # Sanity: weights in plausible range
+                if any(w < -0.01 or w > 1.5 for w in weights):
+                    break
+                out.append({
+                    'sub_mesh_key': smk,
+                    'mesh_id': mid,
+                    'count': count,
+                    'indices': [i & 0xFFFF for i in indices],
+                    'weights': list(weights),
+                })
+                off += size
+            return out
+
+        bones_out = []
+        canonical_at_depth = []
+
+        def walk(start, end, depth):
+            off = start
+            while off + 16 <= end:
+                t = struct.unpack_from('<I', payload, off)[0]
+                if t != 0x52:
+                    off += 1; continue
+                s = struct.unpack_from('<I', payload, off + 4)[0]
+                if s < 184 or off + s > end:
+                    off += 1; continue
+                nlen = struct.unpack_from('<I', payload, off + 12)[0]
+                if nlen == 0 or nlen > 64:
+                    off += 1; continue
+                nm_bytes = payload[off + 16:off + 16 + nlen]
+                if not all((32 <= b < 128) or b == 0 for b in nm_bytes):
+                    off += 1; continue
+                file_name = nm_bytes.decode('ascii', errors='replace').rstrip('\x00')
+
+                # Resolve canonical name
+                while len(canonical_at_depth) > depth:
+                    canonical_at_depth.pop()
+                parent_cname = canonical_at_depth[-1] if canonical_at_depth else None
+                END_SITE_MAP = {
+                    'LFoot': 'LToeNub', 'RFoot': 'RToeNub',
+                    'LeftWrist': 'LeftFingers', 'RightWrist': 'RightFingers',
+                    'Head': 'HeadTop',
+                }
+                if file_name == 'End_Site':
+                    cname = END_SITE_MAP.get(parent_cname, parent_cname)
+                else:
+                    cname = file_name
+                canonical_at_depth.append(cname if cname else file_name)
+
+                hdr_end_rel = 8 + 4 + 4 + nlen + 168
+                chunk_end_abs = off + s
+                desc_start_abs = off + hdr_end_rel
+                first_child_abs = find_first_child_0x52(desc_start_abs, chunk_end_abs)
+                descriptors = parse_descriptor_region(desc_start_abs, first_child_abs)
+
+                bones_out.append({
+                    'bone_name_file': file_name,
+                    'bone_name_canonical': cname,
+                    'depth': depth,
+                    'parent_name': parent_cname,
+                    'descriptors': descriptors,
+                })
+
+                walk(first_child_abs, chunk_end_abs, depth + 1)
+                off = chunk_end_abs
+
+        walk(0, len(payload), 0)
+        return bones_out
+
+    @staticmethod
+    def _extract_skeleton_payload(raw: bytes):
+        """Locate the SKELETON (chunk 0x51) inside raw BES bytes and return its
+        payload (data after the 8-byte chunk header).
+
+        BES nests 0x51 inside an 0x50 ISKE container, which itself may live
+        inside other chunks. Brute-search for the largest 0x51 chunk whose
+        embedded mesh_count and filename_len look plausible.
+        """
+        import struct
+        end = len(raw)
+        best = None  # (off, size)
+        for off in range(0, end - 8):
+            t = struct.unpack_from('<I', raw, off)[0]
+            if t != 0x51:
+                continue
+            s = struct.unpack_from('<I', raw, off + 4)[0]
+            if s < 256 or off + s > end:
+                continue
+            # Header sanity: payload starts with mesh_count (small) + filename_len (small)
+            mc = struct.unpack_from('<I', raw, off + 8)[0]
+            fl = struct.unpack_from('<I', raw, off + 12)[0]
+            if mc < 256 and fl < 128 and 8 + fl + 20 < s:
+                if best is None or s > best[1]:
+                    best = (off, s)
+        if best is None:
+            return None
+        return raw[best[0] + 8 : best[0] + best[1]]
 
     def _import_iske_meshes(self, armature_obj):
         """Import meshes from ISKE nodes, parented to armature.
@@ -1477,10 +2070,78 @@ class BESImporter:
             # Store first vertex flags (all should be same for mesh)
             obj['bes_vertex_flags'] = all_vertex_flags[0] if all_vertex_flags else 0
 
-        # Create vertex group for visualization (using first weight only)
-        vg = obj.vertex_groups.new(name=bone_part.name)
-        for vert_idx, weights in enumerate(all_bone_weights):
-            if weights and weights[0] > 0:
-                vg.add([vert_idx], weights[0], 'REPLACE')
+        # Vertex-group assignment — LEGACY TABLE + parent-shift (proven
+        # working pre-refactor) + IMPLICIT WEIGHT (the actual bug found in
+        # this session).
+        #
+        # Engine uses D3DFVF_XYZBn convention: N stored weights + IMPLICIT
+        # weight on bone_indices[N] = 1 - sum_explicit. Without implicit
+        # handling, multi-weight verts lose 30-83% of their influence and
+        # visibly drift.
+        from ..core.bone_hierarchy import BES_VERTEX_IDX_TO_NAME, ISKE_BONE_PARENTS
+
+        NO_PARENT_SHIFT_INDICES = {
+            12,                                    # phantom Chest2 → maps to Chest deform
+            13, 14, 15, 16, 17, 18, 19, 20, 21,   # arms (legacy table already +1 shifted)
+        }
+
+        def resolve_vg_name(bone_idx):
+            bone_name = BES_VERTEX_IDX_TO_NAME.get(bone_idx)
+            if bone_name is None:
+                return None
+            if bone_idx in NO_PARENT_SHIFT_INDICES:
+                return bone_name
+            parent_name = ISKE_BONE_PARENTS.get(bone_name)
+            return parent_name if parent_name else bone_name
+
+        def assign_vg(vidx, bone_idx, w):
+            name = resolve_vg_name(bone_idx)
+            if name is None:
+                return
+            if name not in obj.vertex_groups:
+                obj.vertex_groups.new(name=name)
+            obj.vertex_groups[name].add([vidx], w, 'ADD')
+
+        # Default bone for verts with NO XYZB data (BESVertex in vsize=32
+        # chunks). Without this fallback those verts end up with zero vertex
+        # groups and stay frozen in T-pose during animation while neighbouring
+        # weighted verts move with the armature — visible as position
+        # mismatch at belt/pelvis/armpit seams where vsize=32 and vsize=40+
+        # chunks are mixed within the same bone_part mesh.
+        DEFAULT_BODYPART_BONE = {
+            'bodyback': 'Chest', 'bodyfront': 'Chest',
+            'leftarm': 'LeftShoulder', 'rightarm': 'RightShoulder',
+            'leftleg': 'LeftHip', 'rightleg': 'RightHip',
+        }
+        bp_name = (bone_part.body_part or '').lower()
+        default_bone = DEFAULT_BODYPART_BONE.get(bp_name)
+
+        for vert_idx in range(len(all_bone_weights)):
+            weights = all_bone_weights[vert_idx]
+            indices = all_bone_indices[vert_idx]
+            num_weights = len(weights)
+
+            # Apply explicit weights via legacy resolver
+            explicit_sum = 0.0
+            any_assigned = False
+            for w_i, weight in enumerate(weights):
+                if weight <= 0.001 or w_i >= len(indices):
+                    continue
+                assign_vg(vert_idx, indices[w_i], weight)
+                explicit_sum += weight
+                any_assigned = True
+
+            # Apply implicit weight on bone_indices[num_weights] = 1 - sum
+            # Only for XYZB1..XYZB3 (where there's room for implicit bone).
+            implicit_weight = 1.0 - explicit_sum
+            if implicit_weight > 0.001 and num_weights < 4 and num_weights < len(indices):
+                assign_vg(vert_idx, indices[num_weights], implicit_weight)
+                any_assigned = True
+
+            # Fallback: vert has no XYZB data → assign to body-part default bone
+            if not any_assigned and default_bone is not None:
+                if default_bone not in obj.vertex_groups:
+                    obj.vertex_groups.new(name=default_bone)
+                obj.vertex_groups[default_bone].add([vert_idx], 1.0, 'ADD')
 
         return obj

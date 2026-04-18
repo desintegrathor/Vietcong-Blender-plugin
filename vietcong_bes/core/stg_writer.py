@@ -115,10 +115,13 @@ class STGWriter:
         num_tracks = len(position_tracks) + len(rotation_tracks)
         num_components = num_tracks * 3
 
-        # Write header
+        # Write header — NEW format (STG\xFF).
+        # +8 is fps (float), NOT duration. Previous code wrote `anim.duration`
+        # there which produced files the engine reads at the wrong speed.
+        # See stg_parser._parse_new_format for the full header layout.
         f.write(self.MAGIC)
         f.write(struct.pack('<I', self.anim.version))
-        f.write(struct.pack('<f', self.anim.duration))
+        f.write(struct.pack('<f', self.anim.fps))
         f.write(struct.pack('<I', self.anim.frame_count))
         f.write(struct.pack('<I', num_components))
         f.write(struct.pack('<I', len(bone_indices)))

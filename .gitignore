@@ -8,8 +8,9 @@
 !vietcong_bes/
 !vietcong_bes/**
 
-# Allow README
+# Allow README and CHANGELOG
 !README.md
+!CHANGELOG.md
 
 # Exclude __pycache__ and .pyc everywhere
 __pycache__/

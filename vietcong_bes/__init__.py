@@ -16,10 +16,10 @@ Features:
 bl_info = {
     "name": "Vietcong BES Format",
     "author": "Erik Blasko (fork of desintegrathor's plugin)",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (4, 0, 0),
     "location": "File > Import/Export > Vietcong BES (.bes)",
-    "description": "Import and Export Vietcong BES model files",
+    "description": "Import and Export Vietcong BES model files with STG/MANM animation support",
     "warning": "",
     "doc_url": "https://github.com/erik-blasko/Vietcong-Blender-plugin",
     "tracker_url": "https://github.com/erik-blasko/Vietcong-Blender-plugin/issues",
@@ -50,6 +50,10 @@ def menu_func_import(self, context):
     self.layout.operator(
         importers.IMPORT_OT_stg.bl_idname,
         text="Vietcong STG Animation (.stg)"
+    )
+    self.layout.operator(
+        importers.IMPORT_OT_manm.bl_idname,
+        text="Vietcong MANM Weapon Animation (.manm)"
     )
 
 
