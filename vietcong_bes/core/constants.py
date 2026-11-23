@@ -77,9 +77,12 @@ class ChunkType(IntEnum):
     BBOX = 0x0038  # Bounding box (3 floats)
 
     # Skeletal animation (version 0008+)
-    ISKE = 0x0050  # ISKE skeletal node
-    ISKE_MESH = 0x0051  # ISKE mesh data
-    ISKE_UNKNOWN = 0x0054  # Unknown ISKE data (skip 28 bytes)
+    ISKE = 0x0050  # ISKE skeletal node ("Skeleton Object", children = body parts)
+    ISKE_MESH = 0x0051  # Skeleton root (bone tree, see core/skeleton_format.py)
+    SKELETON_BONE = 0x0052  # Bone inside 0x51 (bind pose, channels, skin records)
+    SKELETON_COLLISION = 0x0053  # Collision clusters inside 0x51 (kept raw)
+    ISKE_UNKNOWN = 0x0054  # Bone collision inside 0x52 (variable size, kept raw)
+    SKELETON_RECORD_TABLE = 0x0055  # Record table inside 0x51 (kept raw)
 
     # Skeletal animation (version 0005)
     BONE_NAME = 0x0000  # Bone/body part name (followed by MODEL)

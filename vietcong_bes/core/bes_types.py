@@ -723,6 +723,9 @@ class BESBonePart:
     transform: Optional['BESTransform'] = None
     meshes: List['BESMesh'] = field(default_factory=list)
 
+    # Child index inside the skeleton node 0x50 (skin record "ordinal")
+    ordinal: int = -1
+
     @classmethod
     def parse_name(cls, name: str) -> 'BESBonePart':
         """Parse bone part name into components.
@@ -773,6 +776,10 @@ class BESSkeleton:
     # Raw ISKE_MESH chunk data for roundtrip preservation
     # This contains the complete skeleton hierarchy (bone names, transforms, etc.)
     raw_iske_mesh_data: Optional[bytes] = None
+
+    # Parsed skeleton chunk 0x51 (core/skeleton_format.SkeletonTree); when set,
+    # the writer serialises it instead of raw_iske_mesh_data
+    tree: Optional[Any] = None
 
     # Complete ISKE node tree for roundtrip preservation
     # This includes all LOD/damage variant mesh children

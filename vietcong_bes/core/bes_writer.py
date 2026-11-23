@@ -9,6 +9,7 @@ High-level writer for BES files that handles header, preview, and chunk writing.
 
 from typing import Optional, List
 from ..utils.binary_utils import BinaryWriter, ChunkBuilder
+from .bes_reader import BESReader
 from .constants import (
     BES_MAGIC,
     BES_VERSION_8,
@@ -71,10 +72,11 @@ class BESWriter:
         # Write header
         self._write_header(bes_file.header)
 
-        # Write preview image (always present in all BES versions)
-        # Preview is 12288 bytes (64x64 BGR) at offset 16
-        # Chunks start at offset 12304 (16 + 12288)
-        self._write_preview(bes_file.preview)
+        # Write preview image (12288 bytes, 64x64 BGR at offset 16). Versions
+        # 0004/0005 (character models) have none, matching BESReader.
+        version = bes_file.header.version if bes_file.header else None
+        if version not in BESReader.VERSIONS_WITHOUT_PREVIEW:
+            self._write_preview(bes_file.preview)
 
         # Write INFO chunk at top-level (before OBJECT)
         # Original BES files have: Header -> Preview -> INFO -> OBJECT
@@ -209,8 +211,12 @@ class BESWriter:
         for child in node.children:
             self._write_node_to_builder(nw, child)
 
-        # Write ISKE_MESH chunk if we have raw skeleton data
-        if skeleton and skeleton.raw_iske_mesh_data:
+        # Write the skeleton chunk 0x51: from the parsed tree when available,
+        # else the raw data
+        if skeleton and skeleton.tree is not None:
+            from .skeleton_format import serialize_skeleton
+            self._write_iske_mesh_to_builder(nw, serialize_skeleton(skeleton.tree))
+        elif skeleton and skeleton.raw_iske_mesh_data:
             self._write_iske_mesh_to_builder(nw, skeleton.raw_iske_mesh_data)
 
         w.write(iske_builder.build())
