@@ -6,7 +6,8 @@ import _plugin
 from vietcong_bes.core.bes_reader import BESReader
 from vietcong_bes.core.bes_types import BESBoneVertex
 from vietcong_bes.core.skeleton_format import (
-    deforming_bone, encode_fvf_influences, fvf_influences, object_vertex_weights,
+    default_channels, deforming_bone, encode_fvf_influences, fvf_influences,
+    object_vertex_weights, parse_skeleton, rebuild_skin_records, serialize_skeleton,
     skin_slot_for_group,
 )
 
@@ -64,6 +65,51 @@ class SkinMappingTest(unittest.TestCase):
         self.assertEqual(skin_slot_for_group(names['Chest']).name, 'Neck')
         self.assertEqual(skin_slot_for_group(names['LeftHip']).name, 'LeftKnee')
         self.assertIsNone(skin_slot_for_group(names['Weapon']))
+
+    def test_records_rebuilt_from_vertex_weights(self):
+        """Regenerating every record from per-vertex weights (FVF palette data,
+        the CPU-only records for plain meshes) reproduces the records.
+
+        Not byte-identical: the shipped exporter stored e.g. 1/3 in the record
+        while the FVF keeps 2/3 and the implicit 1 - 2/3 differs by one ulp."""
+        tree = parse_skeleton(self.bes.skeleton.raw_iske_mesh_data)
+        by_slot = tree.bones_by_slot()
+        plain = {}
+        for bone in tree.bones():
+            for rec in bone.records:
+                if not rec.hardware:
+                    plain.setdefault((rec.ordinal, rec.part), []).append((bone, rec))
+        influences = []
+        for part_obj in self.bes.skeleton.bone_parts:
+            for part, mesh in enumerate(part_obj.meshes):
+                key = (part_obj.ordinal, part)
+                if mesh.vertices and isinstance(mesh.vertices[0], BESBoneVertex):
+                    for vi, vert in enumerate(mesh.vertices):
+                        for slot, w in fvf_influences(vert.weights, vert.bone_indices):
+                            influences.append((key[0], key[1], vi, by_slot[slot], w, True))
+                for bone, rec in plain.get(key, []):
+                    for vi, w in zip(rec.indices, rec.weights):
+                        influences.append((key[0], key[1], vi, bone, w, False))
+        rebuild_skin_records(tree, influences)
+        original = parse_skeleton(self.bes.skeleton.raw_iske_mesh_data)
+        for new, old in zip(tree.bones(), original.bones()):
+            self.assertEqual(len(new.records), len(old.records), old.name)
+            # (record order is not significant; the shipped files put the
+            # CPU-only head records first in some bones)
+            key = lambda r: (r.ordinal, r.part)
+            for a, b in zip(sorted(new.records, key=key), sorted(old.records, key=key)):
+                self.assertEqual((a.ordinal, a.part, a.hardware, a.indices),
+                                 (b.ordinal, b.part, b.hardware, b.indices), old.name)
+                for x, y in zip(a.weights, b.weights):
+                    self.assertAlmostEqual(x, y, places=6)
+        self.assertEqual(len(serialize_skeleton(tree)), len(self.bes.skeleton.raw_iske_mesh_data))
+
+    def test_default_channels_match_shipped_numbering(self):
+        tree = parse_skeleton(self.bes.skeleton.raw_iske_mesh_data)
+        bones = list(tree.bones())
+        original = [list(b.channels) for b in bones]
+        default_channels(bones)
+        self.assertEqual([b.channels for b in bones], original)
 
 
 if __name__ == '__main__':

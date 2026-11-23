@@ -11,9 +11,16 @@ import os
 import bpy
 import base64
 import json
+import struct
 from mathutils import Vector
 from typing import Dict, List, Optional, Set
 
+from ..core.skeleton_format import (
+    SkeletonBone, SkeletonTree, default_channels, encode_fvf_influences, fvf_skin_flags,
+    parse_skeleton, rebuild_skin_records, skin_slot_for_group, slot_for_name,
+)
+from ..core.chunk_parser import skeletal_weight_count
+from ..core.anim_math import DEFAULT_SKELETON_SCALE
 from ..core.bes_writer import write_bes_file
 from ..core.bes_types import (
     BESFile,
@@ -481,36 +488,13 @@ class BESExporter:
 
         # Create skeleton for metadata
         skeleton = BESSkeleton(name=skeleton_name)
-
-        # Restore raw ISKE_MESH chunk data for roundtrip export
-        # This preserves the complete skeleton hierarchy and transforms
-        if armature_obj and 'bes_raw_iske_mesh_data' in armature_obj:
-            import base64
-            skeleton.raw_iske_mesh_data = base64.b64decode(armature_obj['bes_raw_iske_mesh_data'].encode('ascii'))
-            print(f"DEBUG: Restored {len(skeleton.raw_iske_mesh_data)} bytes of raw ISKE data from armature")
-
-        # Restore complete ISKE node tree for roundtrip preservation
-        # This includes all LOD/damage variant mesh children
-        if armature_obj and 'bes_iske_node' in armature_obj:
-            import pickle, base64
-            pickled = base64.b64decode(armature_obj['bes_iske_node'].encode('ascii'))
-            skeleton.iske_node = pickle.loads(pickled)
-            print(f"DEBUG: Restored ISKE node with {len(skeleton.iske_node.children)} children ({len(pickled)} bytes)")
-
         bes_file.skeleton = skeleton
 
-        # If we have a restored ISKE node, use it directly instead of reconstructing
-        if skeleton.iske_node:
-            # Create root node
-            bes_file.root_node = BESNode(
-                name="Scene Root",
-                name_hash=calculate_name_hash("Scene Root"),
-            )
-            # Use restored ISKE node
-            skeleton.iske_node.parent = bes_file.root_node
-            bes_file.root_node.children.append(skeleton.iske_node)
-            print(f"DEBUG: Using restored ISKE node tree (preserves all LOD/damage data)")
-            return
+        # Skeleton tree (0x51): the imported one as template for the data the
+        # Blender armature does not hold (collision chunks, matrix1, channel
+        # keys), updated from the armature; or a new one built from it.
+        tree, holder_of_group = self._build_skeleton_tree(armature_obj)
+        skeleton.tree = tree
 
         # Create root node
         bes_file.root_node = BESNode(
@@ -526,24 +510,126 @@ class BESExporter:
         skeleton_node.parent = bes_file.root_node
         bes_file.root_node.children.append(skeleton_node)
 
-        # Sort bone parts by import order
+        # Keep the 0x50 child order of the import (it is the skin record
+        # "ordinal"); new objects go last
         sorted_parts = sorted(bone_part_objects,
-                              key=lambda o: o.get('bes_import_order', float('inf')))
+                              key=lambda o: (o.get('bes_object_index', float('inf')),
+                                             o.get('bes_import_order', float('inf'))))
 
-        # Convert each bone part object to BESNode and add as child
+        # Convert each bone part object to BESNode and add as child; collect
+        # the vertex weights of the written vertices for the skin records
+        influences = []
         for obj in sorted_parts:
-            bone_node = self._convert_bone_part_to_node(obj)
+            bone_node, mesh_weights = self._convert_bone_part_to_node(obj, holder_of_group)
             if bone_node:
+                ordinal = len(skeleton_node.children)
                 bone_node.parent = skeleton_node
                 skeleton_node.children.append(bone_node)
+
+                for part, (vertex_weights, hardware) in enumerate(mesh_weights):
+                    for index, weights in enumerate(vertex_weights):
+                        for holder, weight in weights:
+                            influences.append((ordinal, part, index, holder, weight, hardware))
 
                 # Also track as BESBonePart for metadata
                 bone_part = BESBonePart.parse_name(bone_node.name)
                 bone_part.meshes = bone_node.meshes
                 bone_part.transform = bone_node.transform
+                bone_part.ordinal = ordinal
                 skeleton.add_bone_part(bone_part)
 
-    def _convert_bone_part_to_node(self, obj: bpy.types.Object) -> Optional[BESNode]:
+        if tree is not None:
+            rebuild_skin_records(tree, influences)
+
+    def _build_skeleton_tree(self, armature_obj):
+        """Skeleton tree for export and {Blender bone name: record holder bone}.
+
+        Bone heads come from the armature rest pose (offset = parent delta /
+        scale, matrix2 translation = head). Unedited bones keep their original
+        values bit for bit.
+        """
+        if armature_obj is None or armature_obj.type != 'ARMATURE':
+            print("BES Export: skeletal model without armature, no skeleton written")
+            return None, {}
+
+        bones = armature_obj.data.bones
+        tree = None
+        names = []
+        raw = armature_obj.get('bes_raw_iske_mesh_data')
+        if raw:
+            import base64
+            try:
+                tree = parse_skeleton(base64.b64decode(raw.encode('ascii')))
+                names = json.loads(armature_obj.get('bes_bone_order', '[]'))
+            except (ValueError, KeyError, struct.error) as e:
+                print(f"BES Export: stored skeleton unusable ({e}), building a new one")
+                tree = None
+        template_bones = list(tree.bones()) if tree is not None else []
+        if tree is not None and (len(names) != len(template_bones)
+                                 or any(n not in bones for n in names)
+                                 or len(names) != len(bones)):
+            print("BES Export: armature bones differ from the imported skeleton, building a new one")
+            tree = None
+
+        if tree is None:
+            tree, names = self._new_skeleton_tree(armature_obj)
+            template_bones = list(tree.bones())
+
+        scale = tree.scale if tree.scale else DEFAULT_SKELETON_SCALE
+        heads = {}
+        for ske_bone, name in zip(template_bones, names):
+            head = tuple(bones[name].head_local)
+            heads[id(ske_bone)] = head
+            if max(abs(h - o) for h, o in zip(head, ske_bone.head)) > 1e-6:
+                parent_head = heads.get(id(ske_bone.parent), (0.0, 0.0, 0.0))
+                ske_bone.offset = tuple((h - p) / scale for h, p in zip(head, parent_head))
+                ske_bone.matrix2 = list(ske_bone.matrix2[:12]) + [head[0], head[1], head[2], ske_bone.matrix2[15]]
+
+        holder_of_group = {}
+        for ske_bone, name in zip(template_bones, names):
+            holder = skin_slot_for_group(ske_bone)
+            if holder is not None:
+                holder_of_group[name] = holder
+        return tree, holder_of_group
+
+    def _new_skeleton_tree(self, armature_obj):
+        """Skeleton tree for an armature that was not imported from a BES file."""
+        bones = armature_obj.data.bones
+        scale = float(armature_obj.get('bes_skeleton_scale', DEFAULT_SKELETON_SCALE))
+        tree = SkeletonTree(name=armature_obj.get('bes_skeleton_file', 'skeleton.bvh'),
+                            name_raw=b'', scale=scale, channel_word=0)
+        names = []
+        identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+        def add(bone, parent):
+            name = bone.get('bes_name', bone.name.split('.')[0])
+            head = tuple(bone.head_local)
+            parent_head = tuple(bone.parent.head_local) if bone.parent else (0.0, 0.0, 0.0)
+            ske = SkeletonBone(
+                name=name, name_raw=b'',
+                slot=slot_for_name(name, parent.slot if parent else None),
+                offset=tuple((h - p) / scale for h, p in zip(head, parent_head)),
+                channels=[0] * 6, matrix1=list(identity),
+                matrix2=identity[:12] + [head[0], head[1], head[2], 1.0],
+                parent=parent,
+            )
+            (parent.children if parent else tree.children).append(ske)
+            names.append(bone.name)
+            for child in bone.children:
+                add(child, ske)
+
+        for bone in bones:
+            if bone.parent is None:
+                add(bone, None)
+        ordered = list(tree.bones())
+        # tree.bones() is depth-first like add(), so names line up
+        default_channels(ordered)
+        tree.channel_word = sum(1 for b in ordered for c in b.channels if c)
+        print(f"BES Export: built a new skeleton with {len(ordered)} bones "
+              f"(no collision data, default channel numbering)")
+        return tree, names
+
+    def _convert_bone_part_to_node(self, obj: bpy.types.Object, holder_of_group=None):
         """Convert a Blender bone part object to BESNode.
 
         This uses the regular node conversion but preserves bone part naming
@@ -554,10 +640,10 @@ class BESExporter:
             obj: Blender mesh object with bes_is_bone_part property
 
         Returns:
-            BESNode or None if conversion fails
+            (BESNode or None, [(per-vertex [(holder bone, weight)], hardware) per mesh])
         """
         if obj.type != 'MESH':
-            return None
+            return None, []
 
         # Get the original bone name (not Blender object name which may have .001 suffix)
         bone_name = obj.get('bes_bone_name', obj.name)
@@ -586,14 +672,10 @@ class BESExporter:
         else:
             node.transform = self._convert_transform(obj)
 
-        # Convert mesh data - use bone vertex format if we have stored bone weights
+        # Convert mesh data with the skin weights taken from the vertex groups
+        mesh_weights = []
         if obj.data:
-            if 'bes_bone_weights' in obj:
-                # Bone part with stored weights - use BESBoneVertex format
-                meshes = self._convert_bone_meshes(obj)
-            else:
-                # Regular mesh conversion
-                meshes = self._convert_meshes(obj)
+            meshes, mesh_weights = self._convert_bone_meshes(obj, holder_of_group or {})
             node.meshes.extend(meshes)
 
         # Restore properties if present
@@ -601,7 +683,7 @@ class BESExporter:
             props_text = obj['bes_user_properties']
             node.properties = BESProperties(raw_text=props_text)
 
-        return node
+        return node, mesh_weights
 
     def _convert_transform(self, obj: bpy.types.Object) -> BESTransform:
         """Convert Blender object transform to BES transform.
@@ -804,40 +886,34 @@ class BESExporter:
 
         return node
 
-    def _convert_bone_meshes(self, obj: bpy.types.Object) -> List[BESMesh]:
-        """Convert Blender mesh with bone weights to BES meshes with BESBoneVertex.
+    def _convert_bone_meshes(self, obj: bpy.types.Object, holder_of_group: dict):
+        """Convert a body part mesh to BES meshes and its skin weights.
 
-        This method is used for bone part objects that have stored bone weight data.
-        It creates BESBoneVertex instead of BESVertex to preserve the skeletal data.
+        Weights come from the vertex groups (group name = Blender bone that
+        deforms the vertex). Each group is written to the records/palette slot
+        of a child of that bone (holder_of_group), as the engine deforms a slot
+        with its parent's pose (0x10092320). Meshes that were FVF-skinned keep
+        FVF blend weights (up to 4 influences); plain meshes (0x112 heads) are
+        written static and skinned through the records only.
 
         Args:
-            obj: Blender mesh object with bes_bone_weights custom property
+            obj: Blender mesh object (rest mesh, modifiers are not applied)
+            holder_of_group: {bone name: SkeletonBone holding its records}
 
         Returns:
-            List of BES meshes with BESBoneVertex vertices
+            (meshes, [(per-vertex [(holder, weight)], hardware) per mesh])
         """
-        # Get stored bone weight data
-        try:
-            bone_weights = json.loads(obj['bes_bone_weights'])
-        except (KeyError, json.JSONDecodeError):
-            bone_weights = []
+        vertex_flags = int(obj.get('bes_vertex_flags', 0))
+        skinned = bool(vertex_flags & 0x1000) or not vertex_flags
+        base_flags = vertex_flags if vertex_flags & 0x1000 else 0x1118
+        explicit_wanted = skeletal_weight_count(base_flags) or 1
 
-        try:
-            bone_indices = json.loads(obj['bes_bone_indices'])
-        except (KeyError, json.JSONDecodeError):
-            bone_indices = []
-
-        vertex_flags = obj.get('bes_vertex_flags', 0)
-
-        # Get evaluated mesh (with modifiers applied)
-        depsgraph = self.context.evaluated_depsgraph_get()
-        eval_obj = obj.evaluated_get(depsgraph)
-        mesh_data = eval_obj.to_mesh()
-
+        # Rest mesh without the armature modifier
+        mesh_data = obj.to_mesh()
         if not mesh_data:
-            return []
+            return [], []
 
-        # Triangulate
+        # Triangulate (keeps vertex indices)
         import bmesh
         bm = bmesh.new()
         bm.from_mesh(mesh_data)
@@ -845,26 +921,44 @@ class BESExporter:
         bm.to_mesh(mesh_data)
         bm.free()
 
-        # Get UV layer
         uv_layer = mesh_data.uv_layers.active
-
-        # Calculate loop triangles
         mesh_data.calc_loop_triangles()
 
-        # Group triangles by material index
+        # Per Blender vertex: [(holder, weight)], normalised, largest first
+        group_names = {g.index: g.name for g in obj.vertex_groups}
+        warned = set()
+        vertex_influences = []
+        for vert in obj.data.vertices:
+            weights = {}
+            for g in vert.groups:
+                name = group_names.get(g.group)
+                if g.weight <= 0.0 or name is None:
+                    continue
+                holder = holder_of_group.get(name)
+                if holder is None:
+                    if name not in warned:
+                        warned.add(name)
+                        print(f"BES Export: vertex group '{name}' of '{obj.name}' has no skin slot "
+                              f"(not a bone with child bones), ignored")
+                    continue
+                weights[id(holder)] = (holder, weights.get(id(holder), (holder, 0.0))[1] + g.weight)
+            items = sorted(weights.values(), key=lambda hw: -hw[1])
+            if skinned:
+                items = items[:4]
+            total = sum(w for _h, w in items)
+            if items and abs(total - 1.0) > 1e-6:
+                items = [(h, w / total) for h, w in items]
+            vertex_influences.append(items)
+
         tris_by_material: Dict[int, list] = {}
         for tri in mesh_data.loop_triangles:
-            mat_idx = tri.material_index
-            if mat_idx not in tris_by_material:
-                tris_by_material[mat_idx] = []
-            tris_by_material[mat_idx].append(tri)
+            tris_by_material.setdefault(tri.material_index, []).append(tri)
 
-        # Create one BESMesh per material
         result = []
+        result_weights = []
         for blender_mat_idx in sorted(tris_by_material.keys()):
             tris = tris_by_material[blender_mat_idx]
 
-            # Get BES material index
             bes_mat_index = NO_MATERIAL
             if blender_mat_idx < len(mesh_data.materials) and mesh_data.materials[blender_mat_idx]:
                 mat = mesh_data.materials[blender_mat_idx]
@@ -873,22 +967,22 @@ class BESExporter:
                     bes_mat_index = self._material_indices_by_name.get(mat.name, NO_MATERIAL)
 
             bes_mesh = BESMesh(material_index=bes_mat_index)
-
-            # Map: (original_vert_idx, uv_tuple) -> new_vert_idx
+            mesh_weights = []
             vertex_map: Dict[tuple, int] = {}
+            explicit = explicit_wanted
+            if skinned:
+                needed = max((len(vertex_influences[v]) for t in tris for v in t.vertices), default=1)
+                explicit = min(max(explicit_wanted, needed - 1), 4)
+            flags = fvf_skin_flags(base_flags, explicit)
 
             for tri in tris:
                 face_indices = []
-
                 for i, orig_vert_idx in enumerate(tri.vertices):
                     loop_idx = tri.loops[i]
-
-                    # Get vertex data (raw coordinates)
                     vert = mesh_data.vertices[orig_vert_idx]
                     pos = tuple(vert.co)
                     normal = tuple(vert.normal)
 
-                    # Get UV
                     if uv_layer:
                         uv = uv_layer.data[loop_idx].uv
                         bes_uv = blender_to_bes_uv(tuple(uv))
@@ -898,49 +992,34 @@ class BESExporter:
                         uv_key = None
 
                     vertex_key = (orig_vert_idx, uv_key)
-
                     if vertex_key in vertex_map:
                         new_vert_idx = vertex_map[vertex_key]
                     else:
                         new_vert_idx = len(bes_mesh.vertices)
-
-                        # Get bone weights and indices from stored data
-                        if orig_vert_idx < len(bone_weights):
-                            weights = bone_weights[orig_vert_idx]
+                        influences = vertex_influences[orig_vert_idx]
+                        if skinned:
+                            slots = [(h.slot, w) for h, w in influences] or [(0, 1.0)]
+                            weights, indices = encode_fvf_influences(slots, explicit)
+                            bes_vert = BESBoneVertex(
+                                position=pos, weights=weights, normal=normal,
+                                uv=bes_uv, bone_indices=indices, flags=flags,
+                            )
                         else:
-                            weights = [1.0]
-
-                        if orig_vert_idx < len(bone_indices):
-                            indices = bone_indices[orig_vert_idx]
-                        else:
-                            indices = []
-
-                        bes_vert = BESBoneVertex(
-                            position=pos,
-                            weights=weights,
-                            normal=normal,
-                            uv=bes_uv,
-                            bone_indices=indices,
-                            flags=vertex_flags,
-                        )
+                            bes_vert = BESVertex(position=pos, normal=normal,
+                                                 uvs=[bes_uv], flags=vertex_flags)
                         bes_mesh.vertices.append(bes_vert)
+                        mesh_weights.append(influences)
                         vertex_map[vertex_key] = new_vert_idx
-
                     face_indices.append(new_vert_idx)
 
-                bes_mesh.faces.append(BESFace(
-                    a=face_indices[0],
-                    b=face_indices[1],
-                    c=face_indices[2],
-                ))
+                bes_mesh.faces.append(BESFace(a=face_indices[0], b=face_indices[1], c=face_indices[2]))
 
             if bes_mesh.vertices and bes_mesh.faces:
                 result.append(bes_mesh)
+                result_weights.append((mesh_weights, skinned))
 
-        # Clean up
-        eval_obj.to_mesh_clear()
-
-        return result
+        obj.to_mesh_clear()
+        return result, result_weights
 
     def _convert_meshes(self, obj: bpy.types.Object) -> List[BESMesh]:
         """Convert Blender mesh to multiple BES meshes (one per material).

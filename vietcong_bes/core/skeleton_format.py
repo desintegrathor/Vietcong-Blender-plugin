@@ -374,3 +374,55 @@ def skin_slot_for_group(bone: SkeletonBone) -> Optional[SkeletonBone]:
     if not kids:
         return bone if bone.parent is None else None
     return max(kids, key=lambda c: (len(c.records), -kids.index(c)))
+
+
+def fvf_skin_flags(base_flags: int, explicit: int) -> int:
+    """FVF flags for skinned vertices with `explicit` blend weights (0..4)."""
+    position = {0: 0x6, 1: 0x8, 2: 0xA, 3: 0xC, 4: 0xE}[explicit]
+    return (base_flags & ~0xE) | position | 0x1000
+
+
+def rebuild_skin_records(tree: SkeletonTree, influences) -> None:
+    """Replace all skin records of the tree.
+
+    `influences` yields (ordinal, part, vertex index, holder bone, weight,
+    hardware): the holder is the bone whose records carry the vertex (the
+    child of the deforming bone, see skin_slot_for_group), `hardware` says
+    whether the mesh also has FVF palette data (record count bit 31).
+    Records are ordered by (ordinal, part) with ascending vertex indices,
+    as in the shipped files.
+    """
+    collected: Dict[int, Dict[Tuple[int, int], Dict[int, float]]] = {}
+    hardware: Dict[Tuple[int, int], bool] = {}
+    holders: Dict[int, SkeletonBone] = {}
+    for ordinal, part, index, holder, weight, hw in influences:
+        if weight <= 0.0:
+            continue
+        holders[id(holder)] = holder
+        key = (ordinal, part)
+        hardware[key] = bool(hw)
+        verts = collected.setdefault(id(holder), {}).setdefault(key, {})
+        verts[index] = verts.get(index, 0.0) + weight
+    for bone in tree.bones():
+        bone.records = []
+        for key in sorted(collected.get(id(bone), {})):
+            verts = collected[id(bone)][key]
+            indices = sorted(verts)
+            bone.records.append(SkinRecord(key[0], key[1], hardware[key], indices,
+                                           [verts[i] for i in indices]))
+
+
+def default_channels(bones: List[SkeletonBone]) -> None:
+    """Number the BVH channels of a new skeleton like the shipped ones:
+    the first root gets Xpos Ypos Zpos Zrot Xrot Yrot, every other bone with
+    children Zrot Xrot Yrot; end bones (End_Site, Weapon, leaves) get none."""
+    counter = 0
+    for bone in bones:
+        if bone.parent is None and counter == 0:
+            bone.channels = [1, 2, 3, 5, 6, 4]
+            counter = 6
+        elif bone.bone_children and bone.name not in ('End_Site', 'Weapon'):
+            bone.channels = [0, 0, 0, counter + 2, counter + 3, counter + 1]
+            counter += 3
+        else:
+            bone.channels = [0] * 6

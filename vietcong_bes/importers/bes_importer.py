@@ -1172,20 +1172,12 @@ class BESImporter:
         # Store original skeleton name for export
         arm_obj['bes_skeleton_name'] = skeleton.name
 
-        # Store raw ISKE_MESH chunk data for roundtrip export
-        # This preserves the complete skeleton hierarchy and transforms
+        # Store the skeleton chunk 0x51 as export template: it keeps the data
+        # the armature cannot hold (collision chunks 0x53/0x54, matrix1,
+        # channel keys). Bones and skin records are rebuilt from Blender data.
         if skeleton.raw_iske_mesh_data:
             import base64
             arm_obj['bes_raw_iske_mesh_data'] = base64.b64encode(skeleton.raw_iske_mesh_data).decode('ascii')
-            print(f"DEBUG: Stored {len(skeleton.raw_iske_mesh_data)} bytes of raw ISKE data in armature")
-
-        # Store complete ISKE node tree for roundtrip preservation
-        # This includes all LOD/damage variant mesh children
-        if skeleton.iske_node:
-            import pickle, base64
-            pickled = pickle.dumps(skeleton.iske_node)
-            arm_obj['bes_iske_node'] = base64.b64encode(pickled).decode('ascii')
-            print(f"DEBUG: Stored ISKE node with {len(skeleton.iske_node.children)} children ({len(pickled)} bytes)")
 
         tree = skeleton.tree
         if tree is not None:
@@ -1498,10 +1490,9 @@ class BESImporter:
 
         Handles BESBoneVertex format (36-52 byte skeletal vertices with 1-5 bone weights).
 
-        Bone weight preservation:
-        - All weights per vertex are stored as JSON in mesh custom property 'bes_bone_weights'
-        - Bone indices per vertex stored as JSON in 'bes_bone_indices'
-        - Vertex flags stored in 'bes_vertex_flags' for export format detection
+        Skin weights become vertex groups (from the 0x52 skin records); the
+        exporter rebuilds FVF weights and records from them. Vertex flags are
+        stored in 'bes_vertex_flags' for export format detection.
 
         Args:
             bone_part: BES bone part with mesh data
@@ -1589,12 +1580,9 @@ class BESImporter:
         obj = bpy.data.objects.new(bone_part.name, mesh)
         self.context.collection.objects.link(obj)
 
-        # Store bone weight data for roundtrip export
-        # Using JSON to preserve the full weight structure per vertex
-        if all_bone_weights:
-            obj['bes_bone_weights'] = json.dumps(all_bone_weights)
-        if all_bone_indices:
-            obj['bes_bone_indices'] = json.dumps(all_bone_indices)
+        # The vertex flags decide on export whether the mesh keeps FVF blend
+        # data (0x1000 set) or stays static and skinned by records only;
+        # the weights themselves live in the vertex groups
         if all_vertex_flags:
             # Store first vertex flags (all should be same for mesh)
             obj['bes_vertex_flags'] = all_vertex_flags[0] if all_vertex_flags else 0
