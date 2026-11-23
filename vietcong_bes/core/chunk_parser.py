@@ -52,6 +52,24 @@ from .bes_types import (
     calculate_name_hash,
 )
 
+# D3DFVF position types XYZB1..XYZB5 -> number of betas
+_FVF_BETAS = {0x6: 1, 0x8: 2, 0xA: 3, 0xC: 4, 0xE: 5}
+_FVF_POSITION_MASK = 0xE
+_FVF_LASTBETA_UBYTE4 = 0x1000
+
+
+def skeletal_weight_count(flags: int) -> Optional[int]:
+    """Explicit blend weights of a skinned FVF, None for non-skinned vertices.
+
+    Skinned BES vertices are XYZBn with D3DFVF_LASTBETA_UBYTE4: n - 1 float
+    weights followed by four palette indices (the characters use 0x1118 and
+    0x111A). Plain XYZ (0x2) vertices are static whatever their size.
+    """
+    betas = _FVF_BETAS.get(flags & _FVF_POSITION_MASK)
+    if betas is None or not flags & _FVF_LASTBETA_UBYTE4:
+        return None
+    return betas - 1
+
 
 class ChunkParser:
     """Parser for BES chunk structure."""
@@ -470,16 +488,18 @@ class ChunkParser:
 
         mesh.flags = flags
 
-        # Detect skeletal vertices by VERTEX SIZE
-        # Skeletal: extra bytes = weights(4*N) + bone_indices(4)
-        # So: extra_bytes = 4*N + 4, meaning N = (extra_bytes - 4) / 4
-        extra_bytes = vertex_size - 32
-        if extra_bytes >= 8 and (extra_bytes - 4) % 4 == 0:
-            num_weights = (extra_bytes - 4) // 4
-            if 1 <= num_weights <= 4:
-                # Skeletal vertex format detected
+        # Detect skeletal vertices by the D3D FVF position type, not by size:
+        # a static mesh with two UV sets (XYZ|NORMAL|TEX2, 40 bytes) has the
+        # same size as XYZB2|LASTBETA_UBYTE4|NORMAL|TEX1.
+        num_weights = skeletal_weight_count(flags)
+        if num_weights is not None:
+            tex_count = (flags & D3DFVF.TEXCOUNT_MASK) >> D3DFVF.TEXCOUNT_SHIFT
+            expected_size = 12 + 4 * num_weights + 4 + 12 + 8 * tex_count
+            if vertex_size == expected_size and tex_count == 1:
                 self._parse_skeletal_vertices(mesh, vertex_count, flags, num_weights)
                 return
+            print(f"Warning: unsupported skeletal vertex format 0x{flags:x} "
+                  f"(size {vertex_size}), reading as static")
 
         # Standard vertex format
         # Calculate texture coordinate count from flags
