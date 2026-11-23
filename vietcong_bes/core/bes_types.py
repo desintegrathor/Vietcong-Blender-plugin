@@ -684,6 +684,25 @@ class BESCollision:
 # =============================================================================
 
 @dataclass
+class BESBone:
+    """ISKE skeleton bone with hierarchy.
+
+    Represents a single bone in the skeletal hierarchy (from ISKE_MESH chunk).
+    Used for biped character models with full skeleton rigging.
+    """
+
+    name: str = ''
+    parent_index: int = -1  # Index of parent bone, -1 = root
+    position: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rotation: Tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)  # Quaternion (w, x, y, z)
+    scale: Tuple[float, float, float] = (1.0, 1.0, 1.0)
+    matrix: Optional[List[float]] = None  # 4x4 transform matrix (16 floats)
+
+    # Child bone indices (populated during parsing)
+    children: List[int] = field(default_factory=list)
+
+
+@dataclass
 class BESBonePart:
     """BES body part for skeletal models (version 0005).
 
@@ -744,11 +763,20 @@ class BESSkeleton:
     """Complete skeleton data for version 0005 character models."""
 
     name: str = 'Skeleton Object'
+
+    # ISKE bone hierarchy (parsed from ISKE_MESH chunk)
+    bones: List[BESBone] = field(default_factory=list)
+
+    # Mesh body parts (LOD/damage variants)
     bone_parts: List[BESBonePart] = field(default_factory=list)
 
     # Raw ISKE_MESH chunk data for roundtrip preservation
     # This contains the complete skeleton hierarchy (bone names, transforms, etc.)
     raw_iske_mesh_data: Optional[bytes] = None
+
+    # Complete ISKE node tree for roundtrip preservation
+    # This includes all LOD/damage variant mesh children
+    iske_node: Optional['BESNode'] = None
 
     # Index mapping for quick lookup
     _bone_map: Dict[str, int] = field(default_factory=dict)

@@ -12,6 +12,7 @@ from .bes_types import *
 from .bes_reader import BESReader
 from .bes_writer import BESWriter
 from .chunk_parser import ChunkParser
+from .oct_format import OCTFile, OCTFace, OCTNode, read_oct_file, write_oct_file
 
 
 def register():

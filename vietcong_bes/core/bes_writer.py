@@ -12,6 +12,7 @@ from ..utils.binary_utils import BinaryWriter, ChunkBuilder
 from .constants import (
     BES_MAGIC,
     BES_VERSION_8,
+    BES_VERSION_10,
     EXPORTER_BLENDER,
     PREVIEW_SIZE,
     ChunkType,
@@ -70,11 +71,10 @@ class BESWriter:
         # Write header
         self._write_header(bes_file.header)
 
-        # Version 0005 and 0004 don't have preview images
-        is_v0005 = bes_file.header and bes_file.header.version in ('0005', '0004')
-        if not is_v0005:
-            # Write preview image (only for versions that have it)
-            self._write_preview(bes_file.preview)
+        # Write preview image (always present in all BES versions)
+        # Preview is 12288 bytes (64x64 BGR) at offset 16
+        # Chunks start at offset 12304 (16 + 12288)
+        self._write_preview(bes_file.preview)
 
         # Write INFO chunk at top-level (before OBJECT)
         # Original BES files have: Header -> Preview -> INFO -> OBJECT
@@ -93,9 +93,9 @@ class BESWriter:
             self._writer.write_uint32(header.exporter)
             self._writer.write_uint32(header.reserved)
         else:
-            # Default header
+            # Default header - use version 0010 (newest format)
             self._writer.write(BES_MAGIC)
-            self._writer.write(BES_VERSION_8)
+            self._writer.write(BES_VERSION_10)
             self._writer.write_uint32(EXPORTER_BLENDER)
             self._writer.write_uint32(0)
 

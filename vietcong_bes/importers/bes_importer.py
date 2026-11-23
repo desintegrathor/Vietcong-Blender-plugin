@@ -908,8 +908,17 @@ class BESImporter:
                 obj['bes_collision_chunk'] = json.dumps(collision_data)
 
         # Import children
-        for child_node in bes_node.children:
-            self._import_node(child_node, obj)
+        # Skip importing children of ISKE nodes if skeleton exists - they will be imported via _import_iske_meshes()
+        is_iske = bes_node.node_type == NodeType.ISKE
+        has_skeleton = self.bes_file.skeleton is not None
+        skip_children = is_iske and has_skeleton
+
+        if skip_children:
+            print(f"DEBUG: Skipping children of ISKE node '{bes_node.name}' (skeleton exists)")
+
+        if not skip_children:
+            for child_node in bes_node.children:
+                self._import_node(child_node, obj)
 
         return obj
 
@@ -1069,13 +1078,27 @@ class BESImporter:
         """
         from ..core.bone_hierarchy import get_bone_parent, is_known_bone
 
-        # PRIORITY 1: Use bone_parts if available
-        # (populated from ISKE OBJECT children or v0005 SKELETON_MARKER)
-        if skeleton.bone_parts:
-            self._import_skeleton_flat(skeleton)
+        # PRIORITY 1: Use parsed ISKE bones if available
+        # (parsed from ISKE_MESH chunk with full hierarchy)
+        if skeleton.bones:
+            print(f"DEBUG: Using ISKE bones ({len(skeleton.bones)} bones)")
+            self._import_skeleton_from_iske_bones(skeleton)
             return
 
-        # PRIORITY 2: Fall back to ISKE scene tree traversal
+        # PRIORITY 2: Use bone_parts if available
+        # (populated from ISKE OBJECT children or v0005 SKELETON_MARKER)
+        if skeleton.bone_parts:
+            print(f"DEBUG: Using bone_parts flat import ({len(skeleton.bone_parts)} parts)")
+            arm_obj = self._import_skeleton_flat(skeleton)
+
+            # Also import ISKE node meshes if root is ISKE
+            # (these were skipped in _import_node due to skip_children=True)
+            if self.bes_file.root_node and self.bes_file.root_node.node_type == NodeType.ISKE:
+                print(f"DEBUG: Importing ISKE node meshes for skeletal model")
+                self._import_iske_meshes(arm_obj)
+            return
+
+        # PRIORITY 3: Fall back to ISKE scene tree traversal
         # (for v0006+ models where bone_parts wasn't populated)
         iske_bone_names = self._collect_iske_bone_names()
         iske_bone_transforms = self._collect_iske_bone_transforms()
@@ -1132,6 +1155,161 @@ class BESImporter:
             # v0005 fallback - flat structure with bone parts
             self._import_skeleton_flat(skeleton)
 
+    def _import_skeleton_from_iske_bones(self, skeleton: BESSkeleton):
+        """Import skeleton from parsed ISKE bones with hierarchy.
+
+        Creates Blender armature with full biped bone hierarchy.
+
+        Args:
+            skeleton: BES skeleton with parsed bones
+        """
+        # Create armature
+        armature = bpy.data.armatures.new(skeleton.name)
+        arm_obj = bpy.data.objects.new(skeleton.name, armature)
+        self.context.collection.objects.link(arm_obj)
+        self.context.view_layer.objects.active = arm_obj
+
+        # Store original skeleton name for export
+        arm_obj['bes_skeleton_name'] = skeleton.name
+
+        # Store raw ISKE_MESH chunk data for roundtrip export
+        # This preserves the complete skeleton hierarchy and transforms
+        if skeleton.raw_iske_mesh_data:
+            import base64
+            arm_obj['bes_raw_iske_mesh_data'] = base64.b64encode(skeleton.raw_iske_mesh_data).decode('ascii')
+            print(f"DEBUG: Stored {len(skeleton.raw_iske_mesh_data)} bytes of raw ISKE data in armature")
+
+        # Store complete ISKE node tree for roundtrip preservation
+        # This includes all LOD/damage variant mesh children
+        if skeleton.iske_node:
+            import pickle, base64
+            pickled = pickle.dumps(skeleton.iske_node)
+            arm_obj['bes_iske_node'] = base64.b64encode(pickled).decode('ascii')
+            print(f"DEBUG: Stored ISKE node with {len(skeleton.iske_node.children)} children ({len(pickled)} bytes)")
+
+        bpy.ops.object.mode_set(mode='EDIT')
+
+        # Standard biped skeleton positions (matched to BES mesh data scale)
+        # BES mesh data has character ~1.8m tall centered around Z=0 (feet at Z=-1, head at Z=+0.8)
+        # Head positions for each bone (tail will be set based on children or default)
+        bone_positions = {
+            # Hips (root) at pelvis height
+            'Hips': (0, 0, -0.09),
+            'JWt': (0, 0, -0.04),  # Waist
+
+            # Left leg
+            'LeftHip': (-0.1, 0, -0.09),
+            'LeftKnee': (-0.1, 0, -0.5),
+            'LeftAnkle': (-0.1, 0, -0.9),
+            'LFoot': (-0.1, 0.05, -0.99),
+
+            # Right leg
+            'RightHip': (0.1, 0, -0.09),
+            'RightKnee': (0.1, 0, -0.5),
+            'RightAnkle': (0.1, 0, -0.9),
+            'RFoot': (0.1, 0.05, -0.99),
+
+            # Spine
+            'Chest': (0, 0, 0.15),
+            'Neck': (0, 0, 0.6),
+            'Head': (0, 0, 0.75),
+
+            # Left arm
+            'LeftCollar': (-0.05, 0, 0.55),
+            'LeftShoulder': (-0.15, 0, 0.5),
+            'LeftElbow': (-0.4, 0, 0.35),
+            'LeftWrist': (-0.65, 0, 0.2),
+
+            # Right arm
+            'RightCollar': (0.05, 0, 0.55),
+            'RightShoulder': (0.15, 0, 0.5),
+            'RightElbow': (0.4, 0, 0.35),
+            'RightWrist': (0.65, 0, 0.2),
+
+            # Weapon attachment
+            'Weapon': (0.15, 0.1, 0.4),
+
+            # Additional spine/torso bones
+            'qnr': (0, 0, 0.05),  # Lower chest
+            'htZ': (0, 0, 0.25),  # Upper chest
+        }
+
+        # Create all bones
+        created_bones = {}
+        for i, bes_bone in enumerate(skeleton.bones):
+            edit_bone = armature.edit_bones.new(bes_bone.name)
+
+            # Set bone head position
+            if bes_bone.name in bone_positions:
+                edit_bone.head = bone_positions[bes_bone.name]
+                # Set tail - will be adjusted later based on children
+                edit_bone.tail = (edit_bone.head[0], edit_bone.head[1] + 0.1, edit_bone.head[2])
+            else:
+                # Unknown bone - use simple chain
+                if bes_bone.parent_index == -1:
+                    edit_bone.head = (0, 0, 0)
+                    edit_bone.tail = (0, 0.1, 0)
+                else:
+                    parent_bone = skeleton.bones[bes_bone.parent_index]
+                    if parent_bone.name in created_bones:
+                        parent_edit = created_bones[parent_bone.name]
+                        edit_bone.head = parent_edit.tail
+                        edit_bone.tail = (parent_edit.tail[0], parent_edit.tail[1] + 0.1, parent_edit.tail[2])
+                    else:
+                        edit_bone.head = (0, 0, -i * 0.1)
+                        edit_bone.tail = (0, 0, -i * 0.1 - 0.1)
+
+            created_bones[bes_bone.name] = edit_bone
+
+        # Set parent relationships
+        for bes_bone in skeleton.bones:
+            if bes_bone.parent_index >= 0:
+                parent_bone = skeleton.bones[bes_bone.parent_index]
+                if bes_bone.name in created_bones and parent_bone.name in created_bones:
+                    created_bones[bes_bone.name].parent = created_bones[parent_bone.name]
+                    created_bones[bes_bone.name].use_connect = False
+
+        # Adjust bone tails to point towards first child (better visualization)
+        for bes_bone in skeleton.bones:
+            if bes_bone.name not in created_bones:
+                continue
+
+            edit_bone = created_bones[bes_bone.name]
+
+            # Find first child
+            for child_bone in skeleton.bones:
+                if child_bone.parent_index == skeleton.bones.index(bes_bone):
+                    if child_bone.name in created_bones:
+                        child_edit = created_bones[child_bone.name]
+                        # Point tail towards child head
+                        edit_bone.tail = child_edit.head
+                        break
+
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Store BES bone order for proper vertex weight mapping
+        # This preserves the original bone index mapping from the BES file
+        import json
+        bes_bone_order = [bes_bone.name for bes_bone in skeleton.bones]
+        arm_obj['bes_bone_order'] = json.dumps(bes_bone_order)
+        print(f"DEBUG: Stored BES bone order: {bes_bone_order}")
+
+        # Import meshes from bone_parts parented to armature
+        # bone_parts contain the actual mesh data for LOD/damage variants
+        for bone_part in skeleton.bone_parts:
+            # Only import LOD 0, damage state A (highest quality) for now
+            if bone_part.lod_level == 0 and bone_part.damage_state == 'A':
+                mesh_obj = self._import_bone_part(bone_part, arm_obj)
+                if mesh_obj:
+                    mesh_obj.parent = arm_obj
+                    mesh_obj.parent_type = 'OBJECT'  # Not bone parenting yet
+
+                    # Add armature modifier
+                    mod = mesh_obj.modifiers.new(name="Armature", type='ARMATURE')
+                    mod.object = arm_obj
+
+        print(f"DEBUG: Created armature with {len(created_bones)} bones and imported bone_part meshes")
+
     def _import_skeleton_flat(self, skeleton: BESSkeleton):
         """Import skeletal bone parts with armature.
 
@@ -1139,6 +1317,9 @@ class BESImporter:
 
         Args:
             skeleton: BES skeleton data
+
+        Returns:
+            Created armature object
         """
         import math
         from mathutils import Euler, Vector
@@ -1151,6 +1332,13 @@ class BESImporter:
 
         # Store original skeleton name for export (Blender may rename with .001 suffix)
         arm_obj['bes_skeleton_name'] = skeleton.name
+
+        # Store raw ISKE_MESH chunk data for roundtrip export
+        # This preserves the complete skeleton hierarchy and transforms
+        if skeleton.raw_iske_mesh_data:
+            import base64
+            arm_obj['bes_raw_iske_mesh_data'] = base64.b64encode(skeleton.raw_iske_mesh_data).decode('ascii')
+            print(f"DEBUG: Stored {len(skeleton.raw_iske_mesh_data)} bytes of raw ISKE data in armature")
 
         # BES skeletal models use Z-up coordinate system (same as Blender)
         # No armature rotation needed - vertices are already in world space
@@ -1221,6 +1409,8 @@ class BESImporter:
                         vg = obj.vertex_groups.new(name=bone_name)
                         # Add all vertices with weight 1.0
                         vg.add(list(range(len(obj.data.vertices))), 1.0, 'REPLACE')
+
+        return arm_obj
 
     def _collect_iske_bone_names(self) -> list:
         """Collect bone names from ISKE nodes in scene tree.
@@ -1307,8 +1497,9 @@ class BESImporter:
         if not bone_part.meshes:
             return None
 
-        # Create mesh object
-        obj = self._create_bone_mesh_object(bone_part)
+        # Create mesh object (pass armature if parent is armature)
+        armature_obj = parent_obj if parent_obj and parent_obj.type == 'ARMATURE' else None
+        obj = self._create_bone_mesh_object(bone_part, armature_obj)
 
         if obj:
             # v0005 skeletal models: Transform handling
@@ -1363,7 +1554,7 @@ class BESImporter:
 
         return obj
 
-    def _create_bone_mesh_object(self, bone_part: BESBonePart) -> bpy.types.Object:
+    def _create_bone_mesh_object(self, bone_part: BESBonePart, armature_obj: Optional[bpy.types.Object] = None) -> bpy.types.Object:
         """Create Blender mesh object from bone part.
 
         Handles BESBoneVertex format (36-52 byte skeletal vertices with 1-5 bone weights).
@@ -1375,6 +1566,7 @@ class BESImporter:
 
         Args:
             bone_part: BES bone part with mesh data
+            armature_obj: Optional armature object to map bone indices to bone names for vertex groups
 
         Returns:
             Created Blender mesh object
@@ -1468,10 +1660,50 @@ class BESImporter:
             # Store first vertex flags (all should be same for mesh)
             obj['bes_vertex_flags'] = all_vertex_flags[0] if all_vertex_flags else 0
 
-        # Create vertex group for visualization (using first weight only)
-        vg = obj.vertex_groups.new(name=bone_part.name)
-        for vert_idx, weights in enumerate(all_bone_weights):
-            if weights and weights[0] > 0:
-                vg.add([vert_idx], weights[0], 'REPLACE')
+        # Create vertex groups for proper skinning
+        # Map bone indices to bone names and create vertex groups with multi-bone weights
+        if armature_obj and armature_obj.type == 'ARMATURE':
+            # Use stored BES bone order to correctly map bone indices to bone names
+            # This is critical because Blender's armature.data.bones list may not preserve
+            # the original BES file bone order
+            if 'bes_bone_order' in armature_obj:
+                bes_bone_order = json.loads(armature_obj['bes_bone_order'])
+                print(f"DEBUG: Using stored BES bone order ({len(bes_bone_order)} bones) for vertex weight mapping")
+            else:
+                # Fallback to Blender's bone list order (may cause incorrect skinning!)
+                bes_bone_order = [b.name for b in armature_obj.data.bones]
+                print(f"WARNING: No BES bone order stored, using Blender's bone list order (may be incorrect!)")
+
+            # Collect which bones are actually used by this mesh
+            bones_used = set()
+            for bone_idx_list in all_bone_indices:
+                for bone_idx in bone_idx_list:
+                    if bone_idx > 0:  # Skip 0-padding
+                        bones_used.add(bone_idx)
+
+            # Create vertex group for each used bone
+            vertex_groups = {}
+            for bone_idx in bones_used:
+                if bone_idx < len(bes_bone_order):
+                    bone_name = bes_bone_order[bone_idx]
+                    # Verify that the bone actually exists in the armature
+                    if bone_name in armature_obj.data.bones:
+                        vertex_groups[bone_idx] = obj.vertex_groups.new(name=bone_name)
+                    else:
+                        print(f"WARNING: Bone '{bone_name}' not found in armature for mesh '{obj.name}'")
+                else:
+                    print(f"WARNING: Bone index {bone_idx} out of range for mesh '{obj.name}'")
+
+            # Assign weights to vertex groups (multi-bone skinning)
+            for vert_idx, (bone_idx_list, weight_list) in enumerate(zip(all_bone_indices, all_bone_weights)):
+                for bone_idx, weight in zip(bone_idx_list, weight_list):
+                    if weight > 0.0 and bone_idx in vertex_groups:
+                        vertex_groups[bone_idx].add([vert_idx], weight, 'REPLACE')
+        else:
+            # Fallback: Create single vertex group for visualization (if no armature provided)
+            vg = obj.vertex_groups.new(name=bone_part.name)
+            for vert_idx, weights in enumerate(all_bone_weights):
+                if weights and weights[0] > 0:
+                    vg.add([vert_idx], weights[0], 'REPLACE')
 
         return obj

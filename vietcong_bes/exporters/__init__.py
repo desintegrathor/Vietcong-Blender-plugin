@@ -34,8 +34,31 @@ class EXPORT_OT_bes(bpy.types.Operator, ExportHelper):
         description="Generate 64x64 preview image",
         default=True,
     )
+    validate_before_export: bpy.props.BoolProperty(
+        name="Validate Before Export",
+        description="Run validation checks before exporting (blocks on errors)",
+        default=True,
+    )
 
     def execute(self, context):
+        # Run validation if enabled
+        if self.validate_before_export:
+            from ..utils.validation import validate_bes_export
+
+            result = validate_bes_export(context)
+
+            if result.has_errors:
+                # Store results for panel display
+                context.scene['bes_validation_errors'] = result.errors
+                context.scene['bes_validation_warnings'] = result.warnings
+                context.scene['bes_validation_info'] = result.info
+
+                self.report({'ERROR'}, f"Export blocked: {len(result.errors)} validation errors. Check Vietcong panel in 3D View.")
+                return {'CANCELLED'}
+
+            if result.warnings:
+                self.report({'WARNING'}, f"Exporting with {len(result.warnings)} warnings")
+
         from .bes_exporter import export_bes
         return export_bes(
             context,
@@ -74,9 +97,41 @@ class EXPORT_OT_stg(bpy.types.Operator, ExportHelper):
         return False
 
 
+class EXPORT_OT_oct(bpy.types.Operator, ExportHelper):
+    """Export Vietcong OCT collision mesh"""
+    bl_idname = "export_scene.oct"
+    bl_label = "Export OCT Collision"
+    bl_description = "Export Vietcong OCT collision mesh"
+    bl_options = {'REGISTER', 'PRESET'}
+
+    filename_ext = ".oct"
+    filter_glob: bpy.props.StringProperty(default="*.oct;*.OCT", options={'HIDDEN'})
+
+    export_selected: bpy.props.BoolProperty(
+        name="Selected Only",
+        description="Export only the selected OCT collision mesh",
+        default=False,
+    )
+    preserve_unchanged: bpy.props.BoolProperty(
+        name="Preserve Unchanged Source",
+        description="Copy the original file when imported geometry and material ids are unchanged",
+        default=True,
+    )
+
+    def execute(self, context):
+        from .oct_exporter import export_oct
+        return export_oct(
+            context,
+            self.filepath,
+            export_selected=self.export_selected,
+            preserve_unchanged=self.preserve_unchanged,
+        )
+
+
 classes = [
     EXPORT_OT_bes,
     EXPORT_OT_stg,
+    EXPORT_OT_oct,
 ]
 
 

@@ -150,6 +150,248 @@ class BESMaterialProperties(bpy.types.PropertyGroup):
         default=""
     )
 
+    # ═══════════════════════════════════════════════════════════════════════════
+    # Texture Slots (8 PteroMat texture slots)
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    tex_diffuse_1: StringProperty(
+        name="Diffuse 1",
+        description="Primary diffuse texture",
+        default=""
+    )
+
+    tex_diffuse_1_u_tile: BoolProperty(
+        name="U Tile",
+        description="Tile texture in U direction",
+        default=True
+    )
+
+    tex_diffuse_1_v_tile: BoolProperty(
+        name="V Tile",
+        description="Tile texture in V direction",
+        default=True
+    )
+
+    tex_diffuse_2: StringProperty(
+        name="Diffuse 2",
+        description="Secondary diffuse texture (blend layer)",
+        default=""
+    )
+
+    tex_diffuse_2_u_tile: BoolProperty(
+        name="U Tile",
+        description="Tile texture in U direction",
+        default=True
+    )
+
+    tex_diffuse_2_v_tile: BoolProperty(
+        name="V Tile",
+        description="Tile texture in V direction",
+        default=True
+    )
+
+    tex_diffuse_3: StringProperty(
+        name="Diffuse 3",
+        description="Third diffuse texture (blend layer)",
+        default=""
+    )
+
+    tex_diffuse_3_u_tile: BoolProperty(
+        name="U Tile",
+        description="Tile texture in U direction",
+        default=True
+    )
+
+    tex_diffuse_3_v_tile: BoolProperty(
+        name="V Tile",
+        description="Tile texture in V direction",
+        default=True
+    )
+
+    tex_environment_1: StringProperty(
+        name="Environment 1",
+        description="Primary environment/reflection map",
+        default=""
+    )
+
+    tex_environment_1_u_tile: BoolProperty(
+        name="U Tile",
+        description="Tile texture in U direction",
+        default=True
+    )
+
+    tex_environment_1_v_tile: BoolProperty(
+        name="V Tile",
+        description="Tile texture in V direction",
+        default=True
+    )
+
+    tex_environment_2: StringProperty(
+        name="Environment 2",
+        description="Secondary environment/reflection map",
+        default=""
+    )
+
+    tex_environment_2_u_tile: BoolProperty(
+        name="U Tile",
+        description="Tile texture in U direction",
+        default=True
+    )
+
+    tex_environment_2_v_tile: BoolProperty(
+        name="V Tile",
+        description="Tile texture in V direction",
+        default=True
+    )
+
+    tex_lightmap: StringProperty(
+        name="Lightmap",
+        description="Lightmap texture",
+        default=""
+    )
+
+    tex_lightmap_u_tile: BoolProperty(
+        name="U Tile",
+        description="Tile texture in U direction",
+        default=False
+    )
+
+    tex_lightmap_v_tile: BoolProperty(
+        name="V Tile",
+        description="Tile texture in V direction",
+        default=False
+    )
+
+    tex_lightmap_engine: StringProperty(
+        name="Lightmap Engine",
+        description="Engine-generated lightmap (runtime)",
+        default=""
+    )
+
+    tex_overlay_multi: StringProperty(
+        name="Overlay/Multi",
+        description="Overlay or multi-texture layer",
+        default=""
+    )
+
+    tex_overlay_multi_u_tile: BoolProperty(
+        name="U Tile",
+        description="Tile texture in U direction",
+        default=True
+    )
+
+    tex_overlay_multi_v_tile: BoolProperty(
+        name="V Tile",
+        description="Tile texture in V direction",
+        default=True
+    )
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    # Water / Glass Properties
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    is_water: BoolProperty(
+        name="Water Material",
+        description="Material uses water rendering (animated waves, reflections)",
+        default=False
+    )
+
+    is_glass: BoolProperty(
+        name="Glass Material",
+        description="Material uses glass rendering (refractive, breakable)",
+        default=False
+    )
+
+    water_env_blend: FloatProperty(
+        name="Environment Blend",
+        description="Blend factor between diffuse and environment reflection",
+        min=0.0, max=1.0,
+        default=0.5
+    )
+
+    water_alpha_angle: FloatProperty(
+        name="Alpha Angle",
+        description="Angle-dependent alpha for water/glass",
+        default=0.0
+    )
+
+    water_sharpness: FloatVectorProperty(
+        name="Sharpness",
+        description="Water wave sharpness (X, Y, Z)",
+        size=3,
+        default=(0.0, 0.0, 0.0)
+    )
+
+    water_shifting_xy: FloatVectorProperty(
+        name="Shifting XY",
+        description="Water shifting in world XY space",
+        size=2,
+        default=(0.0, 0.0)
+    )
+
+    water_shifting_uv: FloatVectorProperty(
+        name="Shifting UV",
+        description="Water shifting in UV texture space",
+        size=2,
+        default=(0.0, 0.0)
+    )
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    # Shader Properties
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    shader_type: EnumProperty(
+        name="Shader Type",
+        description="PteroMat shader type",
+        items=[
+            ('0', '#0 Default', 'Default rendering shader'),
+            ('1', '#1 Specular', 'Specular highlight shader'),
+            ('custom', 'Custom', 'Custom shader from file'),
+        ],
+        default='0'
+    )
+
+    shader_filename: StringProperty(
+        name="Shader File",
+        description="Custom shader filename (for type=Custom)",
+        subtype='FILE_PATH',
+        default=""
+    )
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    # Advanced Properties
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    self_illum_color: FloatVectorProperty(
+        name="Self-Illumination",
+        description="Self-illumination color (emissive)",
+        subtype='COLOR',
+        size=3,
+        min=0.0, max=1.0,
+        default=(0.0, 0.0, 0.0)
+    )
+
+    spec_level: IntProperty(
+        name="Specular Level",
+        description="Specular highlight intensity (0-100)",
+        min=0, max=100,
+        default=0
+    )
+
+    opacity_falloff: FloatProperty(
+        name="Opacity Falloff",
+        description="Opacity falloff for edge fading",
+        min=0.0, max=100.0,
+        default=0.0
+    )
+
+    surface_code: StringProperty(
+        name="Surface Code",
+        description="4-character surface type code",
+        maxlen=4,
+        default=""
+    )
+
 
 class BESObjectProperties(bpy.types.PropertyGroup):
     """BES-specific object properties."""
@@ -611,6 +853,164 @@ class BES_PT_material_vegetation(bpy.types.Panel):
 
         layout.prop(bes, "grass_type")
         layout.prop(bes, "grow_type")
+
+
+class BES_PT_material_textures(bpy.types.Panel):
+    """BES Material Texture Slots"""
+    bl_label = "Textures"
+    bl_idname = "BES_PT_material_textures"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "material"
+    bl_parent_id = "BES_PT_material_main"
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and hasattr(mat, 'bes') and mat.bes.material_type == 'pteromat'
+
+    def draw(self, context):
+        layout = self.layout
+        bes = context.material.bes
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        # Helper function to draw a texture slot
+        def draw_texture_slot(layout, bes, prop_name, label, show_tiling=True):
+            box = layout.box()
+            row = box.row()
+            row.prop(bes, prop_name, text=label)
+            row.operator("bes.texture_browser", text="", icon='FILEBROWSER').target_property = prop_name
+
+            if show_tiling and getattr(bes, prop_name):
+                row = box.row(align=True)
+                row.prop(bes, f"{prop_name}_u_tile", text="U Tile", toggle=True)
+                row.prop(bes, f"{prop_name}_v_tile", text="V Tile", toggle=True)
+
+        # Diffuse textures
+        layout.label(text="Diffuse Textures:", icon='TEXTURE')
+        draw_texture_slot(layout, bes, "tex_diffuse_1", "Diffuse 1")
+        draw_texture_slot(layout, bes, "tex_diffuse_2", "Diffuse 2")
+        draw_texture_slot(layout, bes, "tex_diffuse_3", "Diffuse 3")
+
+        layout.separator()
+
+        # Environment textures
+        layout.label(text="Environment Maps:", icon='WORLD')
+        draw_texture_slot(layout, bes, "tex_environment_1", "Environment 1")
+        draw_texture_slot(layout, bes, "tex_environment_2", "Environment 2")
+
+        layout.separator()
+
+        # Lightmaps
+        layout.label(text="Lightmaps:", icon='LIGHT_SUN')
+        draw_texture_slot(layout, bes, "tex_lightmap", "Lightmap")
+        box = layout.box()
+        box.prop(bes, "tex_lightmap_engine", text="Lightmap Engine")
+        box.enabled = False  # Read-only, engine generates this
+
+        layout.separator()
+
+        # Overlay
+        layout.label(text="Overlay:", icon='IMAGE_BACKGROUND')
+        draw_texture_slot(layout, bes, "tex_overlay_multi", "Overlay/Multi")
+
+
+class BES_PT_material_water(bpy.types.Panel):
+    """BES Material Water/Glass Properties"""
+    bl_label = "Water & Glass"
+    bl_idname = "BES_PT_material_water"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "material"
+    bl_parent_id = "BES_PT_material_main"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and hasattr(mat, 'bes') and mat.bes.material_type == 'pteromat'
+
+    def draw(self, context):
+        layout = self.layout
+        bes = context.material.bes
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        # Water properties
+        layout.prop(bes, "is_water")
+
+        if bes.is_water:
+            box = layout.box()
+            box.label(text="Water Properties:", icon='MOD_FLUIDSIM')
+            box.prop(bes, "water_env_blend")
+            box.prop(bes, "water_alpha_angle")
+            box.prop(bes, "water_sharpness")
+            box.prop(bes, "water_shifting_xy")
+            box.prop(bes, "water_shifting_uv")
+
+        layout.separator()
+
+        # Glass properties
+        layout.prop(bes, "is_glass")
+        if bes.is_glass:
+            box = layout.box()
+            box.label(text="Glass rendering enabled", icon='MOD_LATTICE')
+
+
+class BES_PT_material_shader(bpy.types.Panel):
+    """BES Material Shader Settings"""
+    bl_label = "Shader"
+    bl_idname = "BES_PT_material_shader"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "material"
+    bl_parent_id = "BES_PT_material_main"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and hasattr(mat, 'bes') and mat.bes.material_type == 'pteromat'
+
+    def draw(self, context):
+        layout = self.layout
+        bes = context.material.bes
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        layout.prop(bes, "shader_type")
+
+        if bes.shader_type == 'custom':
+            layout.prop(bes, "shader_filename")
+
+
+class BES_PT_material_advanced(bpy.types.Panel):
+    """BES Material Advanced Properties"""
+    bl_label = "Advanced"
+    bl_idname = "BES_PT_material_advanced"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "material"
+    bl_parent_id = "BES_PT_material_main"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and hasattr(mat, 'bes') and mat.bes.material_type == 'pteromat'
+
+    def draw(self, context):
+        layout = self.layout
+        bes = context.material.bes
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        layout.prop(bes, "self_illum_color")
+        layout.prop(bes, "spec_level")
+        layout.prop(bes, "opacity_falloff")
+        layout.separator()
+        layout.prop(bes, "surface_code")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1152,6 +1552,204 @@ class BES_OT_clear_properties(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BES_OT_texture_browser(bpy.types.Operator):
+    """Browse textures from game directory"""
+    bl_idname = "bes.texture_browser"
+    bl_label = "Browse Textures"
+    bl_options = {'REGISTER'}
+
+    # Which property to set when texture is selected
+    target_property: StringProperty(
+        name="Target Property",
+        description="Property to set with selected texture",
+        default=""
+    )
+
+    # Filter for file selection
+    filter_glob: StringProperty(
+        default="*.tga;*.dds;*.bmp;*.TGA;*.DDS;*.BMP",
+        options={'HIDDEN'}
+    )
+
+    # Selected file
+    filepath: StringProperty(
+        subtype='FILE_PATH'
+    )
+
+    directory: StringProperty(
+        subtype='DIR_PATH'
+    )
+
+    def invoke(self, context, event):
+        # Get game path from addon preferences
+        from ..utils.texture_utils import get_game_texture_path
+
+        texture_path = get_game_texture_path()
+        if texture_path:
+            self.directory = texture_path
+
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        import os
+
+        if not self.filepath:
+            return {'CANCELLED'}
+
+        # Get just the filename
+        filename = os.path.basename(self.filepath)
+
+        # Set the property on the active material
+        mat = context.material
+        if mat and hasattr(mat, 'bes') and self.target_property:
+            setattr(mat.bes, self.target_property, filename)
+            self.report({'INFO'}, f"Set {self.target_property} to {filename}")
+
+        return {'FINISHED'}
+
+
+class BES_OT_validate_scene(bpy.types.Operator):
+    """Validate scene for BES export"""
+    bl_idname = "bes.validate_scene"
+    bl_label = "Validate for Export"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from ..utils.validation import validate_bes_export, format_validation_report
+
+        result = validate_bes_export(context)
+
+        # Store result in scene for panel display
+        context.scene['bes_validation_errors'] = result.errors
+        context.scene['bes_validation_warnings'] = result.warnings
+        context.scene['bes_validation_info'] = result.info
+
+        # Print report to console
+        report = format_validation_report(result)
+        print(report)
+
+        # Show summary in UI
+        if result.is_valid:
+            self.report({'INFO'}, f"Validation passed ({len(result.warnings)} warnings)")
+        else:
+            self.report({'ERROR'}, f"Validation failed: {len(result.errors)} errors")
+
+        return {'FINISHED'}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 3D View Sidebar Panels
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class BES_PT_validation(bpy.types.Panel):
+    """BES Export Validation Panel"""
+    bl_label = "Export Validation"
+    bl_idname = "BES_PT_validation"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Vietcong"
+
+    def draw(self, context):
+        layout = self.layout
+
+        # Validate button
+        row = layout.row(align=True)
+        row.scale_y = 1.5
+        row.operator("bes.validate_scene", text="Validate Scene", icon='CHECKMARK')
+
+        # Get stored validation results
+        errors = context.scene.get('bes_validation_errors', [])
+        warnings = context.scene.get('bes_validation_warnings', [])
+        info = context.scene.get('bes_validation_info', [])
+
+        # Show statistics
+        if info:
+            box = layout.box()
+            box.label(text="Statistics:", icon='INFO')
+            for item in info:
+                box.label(text=item)
+
+        # Show errors
+        if errors:
+            box = layout.box()
+            box.alert = True
+            box.label(text=f"Errors ({len(errors)}):", icon='ERROR')
+            for error in errors[:10]:  # Show max 10
+                row = box.row()
+                row.alert = True
+                row.label(text=error[:50] + "..." if len(error) > 50 else error)
+            if len(errors) > 10:
+                box.label(text=f"... and {len(errors) - 10} more")
+
+        # Show warnings
+        if warnings:
+            box = layout.box()
+            box.label(text=f"Warnings ({len(warnings)}):", icon='ERROR')
+            for warning in warnings[:10]:  # Show max 10
+                row = box.row()
+                row.label(text=warning[:50] + "..." if len(warning) > 50 else warning)
+            if len(warnings) > 10:
+                box.label(text=f"... and {len(warnings) - 10} more")
+
+        # Status summary
+        layout.separator()
+        if errors:
+            row = layout.row()
+            row.alert = True
+            row.label(text="NOT READY - Fix errors", icon='CANCEL')
+        elif warnings:
+            row = layout.row()
+            row.label(text="READY (with warnings)", icon='ERROR')
+        elif info:
+            row = layout.row()
+            row.label(text="READY for export", icon='CHECKMARK')
+
+
+class BES_PT_quick_tools(bpy.types.Panel):
+    """BES Quick Tools Panel"""
+    bl_label = "Quick Tools"
+    bl_idname = "BES_PT_quick_tools"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Vietcong"
+
+    def draw(self, context):
+        layout = self.layout
+
+        # Export/Import shortcuts
+        layout.label(text="Import/Export:", icon='IMPORT')
+        row = layout.row(align=True)
+        row.operator("import_scene.bes", text="Import BES", icon='IMPORT')
+        row.operator("export_scene.bes", text="Export BES", icon='EXPORT')
+
+        layout.separator()
+
+        # Property sync
+        layout.label(text="Properties:", icon='PROPERTIES')
+        row = layout.row(align=True)
+        row.operator("bes.sync_props_to_ui", text="Load", icon='IMPORT')
+        row.operator("bes.sync_ui_to_props", text="Save", icon='EXPORT')
+
+        layout.separator()
+
+        # Selection info
+        if context.selected_objects:
+            layout.label(text=f"Selected: {len(context.selected_objects)} objects", icon='RESTRICT_SELECT_OFF')
+
+            # Count meshes and vertices
+            mesh_count = 0
+            vert_count = 0
+            for obj in context.selected_objects:
+                if obj.type == 'MESH':
+                    mesh_count += 1
+                    vert_count += len(obj.data.vertices)
+
+            if mesh_count > 0:
+                layout.label(text=f"  Meshes: {mesh_count}")
+                layout.label(text=f"  Vertices: {vert_count}")
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Registration
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1167,6 +1765,10 @@ classes = [
     BES_PT_material_rendering,
     BES_PT_material_colors,
     BES_PT_material_vegetation,
+    BES_PT_material_textures,
+    BES_PT_material_water,
+    BES_PT_material_shader,
+    BES_PT_material_advanced,
 
     # Object Panels
     BES_PT_object_main,
@@ -1180,6 +1782,10 @@ classes = [
     BES_PT_object_lod,
     BES_PT_object_ladder,
 
+    # 3D View Panels
+    BES_PT_validation,
+    BES_PT_quick_tools,
+
     # Operators
     BES_OT_init_material,
     BES_OT_init_object,
@@ -1188,6 +1794,8 @@ classes = [
     BES_OT_sync_ui_to_props,
     BES_OT_acquire_properties,
     BES_OT_clear_properties,
+    BES_OT_texture_browser,
+    BES_OT_validate_scene,
 ]
 
 

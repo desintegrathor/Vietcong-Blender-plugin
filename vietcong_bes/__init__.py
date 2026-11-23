@@ -27,6 +27,7 @@ bl_info = {
 }
 
 import bpy
+from bpy.props import StringProperty
 
 # Import submodules
 from . import core
@@ -37,8 +38,36 @@ from . import materials
 from . import utils
 
 
+class BESAddonPreferences(bpy.types.AddonPreferences):
+    """Addon preferences for Vietcong BES plugin."""
+    bl_idname = __package__
+
+    game_path: StringProperty(
+        name="Vietcong Game Path",
+        subtype='DIR_PATH',
+        description="Path to Vietcong game directory (for texture browsing)",
+        default=""
+    )
+
+    def draw(self, context):
+        layout = self.layout
+
+        layout.label(text="Game Directory Settings", icon='FILE_FOLDER')
+        box = layout.box()
+        box.prop(self, "game_path")
+
+        if self.game_path:
+            import os
+            if os.path.isdir(self.game_path):
+                layout.label(text="Game path is valid", icon='CHECKMARK')
+            else:
+                layout.label(text="Game path not found!", icon='ERROR')
+
+
 # Classes to register
-classes = []
+classes = [
+    BESAddonPreferences,
+]
 
 
 def menu_func_import(self, context):
@@ -51,6 +80,10 @@ def menu_func_import(self, context):
         importers.IMPORT_OT_stg.bl_idname,
         text="Vietcong STG Animation (.stg)"
     )
+    self.layout.operator(
+        importers.IMPORT_OT_oct.bl_idname,
+        text="Vietcong OCT Collision (.oct)"
+    )
 
 
 def menu_func_export(self, context):
@@ -62,6 +95,10 @@ def menu_func_export(self, context):
     self.layout.operator(
         exporters.EXPORT_OT_stg.bl_idname,
         text="Vietcong STG Animation (.stg)"
+    )
+    self.layout.operator(
+        exporters.EXPORT_OT_oct.bl_idname,
+        text="Vietcong OCT Collision (.oct)"
     )
 
 

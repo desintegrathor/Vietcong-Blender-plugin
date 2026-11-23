@@ -96,36 +96,37 @@ class STGImporter:
     """STG to Blender animation importer."""
 
     # Bone name mapping from STG index to skeleton bone names
-    # Multiple aliases for different naming conventions
+    # Primary names match ISKE bone names from BES files
+    # Alternative names for other skeleton types (3DS Max Biped, etc.)
     # Format: index -> (primary_name, [alternative_names])
     BONE_INDEX_MAP = {
-        0: ('pelvis', ['Hips', 'Root', 'Bip01']),
-        1: ('L_thigh', ['LeftHip', 'Bip01 L Thigh']),
-        2: ('L_calf', ['LeftKnee', 'Bip01 L Calf']),
-        3: ('L_foot', ['LeftAnkle', 'LFoot', 'Bip01 L Foot']),
-        4: ('L_toe0', ['LToe', 'Bip01 L Toe0']),
+        0: ('Hips', ['pelvis', 'Root', 'Bip01']),
+        1: ('LeftHip', ['L_thigh', 'Bip01 L Thigh']),
+        2: ('LeftKnee', ['L_calf', 'Bip01 L Calf']),
+        3: ('LeftAnkle', ['L_foot', 'LFoot', 'Bip01 L Foot']),
+        4: ('LFoot', ['L_toe0', 'LToe', 'Bip01 L Toe0']),
         5: ('L_toe0Nub', ['LToeNub']),
-        6: ('R_thigh', ['RightHip', 'Bip01 R Thigh']),
-        7: ('R_calf', ['RightKnee', 'Bip01 R Calf']),
-        8: ('R_foot', ['RightAnkle', 'RFoot', 'Bip01 R Foot']),
-        9: ('R_toe0', ['RToe', 'Bip01 R Toe0']),
+        6: ('RightHip', ['R_thigh', 'Bip01 R Thigh']),
+        7: ('RightKnee', ['R_calf', 'Bip01 R Calf']),
+        8: ('RightAnkle', ['R_foot', 'RFoot', 'Bip01 R Foot']),
+        9: ('RFoot', ['R_toe0', 'RToe', 'Bip01 R Toe0']),
         10: ('R_toe0Nub', ['RToeNub']),
-        11: ('spine', ['Chest', 'Bip01 Spine']),
-        12: ('spine1', ['Chest2', 'Bip01 Spine1']),
-        13: ('neck', ['Neck', 'Bip01 Neck']),
-        14: ('head', ['Head', 'Bip01 Head']),
-        15: ('headNub', ['HeadTop', 'HeadNub']),
-        16: ('L_clavicle', ['LeftCollar', 'Bip01 L Clavicle']),
-        17: ('L_upper_arm', ['LeftShoulder', 'Bip01 L UpperArm']),
-        18: ('L_forearm', ['LeftElbow', 'Bip01 L Forearm']),
-        19: ('L_hand', ['LeftWrist', 'Bip01 L Hand']),
-        20: ('L_finger0', ['LeftFingers', 'Bip01 L Finger0']),
+        11: ('Chest', ['spine', 'Bip01 Spine']),
+        12: ('htZ', ['spine1', 'Chest2', 'Bip01 Spine1']),
+        13: ('Neck', ['neck', 'Bip01 Neck']),
+        14: ('Head', ['head', 'Bip01 Head']),
+        15: ('HeadTop', ['headNub', 'HeadNub']),
+        16: ('LeftCollar', ['L_clavicle', 'Bip01 L Clavicle']),
+        17: ('LeftShoulder', ['L_upper_arm', 'Bip01 L UpperArm']),
+        18: ('LeftElbow', ['L_forearm', 'Bip01 L Forearm']),
+        19: ('LeftWrist', ['L_hand', 'Bip01 L Hand']),
+        20: ('LeftFingers', ['L_finger0', 'Bip01 L Finger0']),
         21: ('L_finger0Nub', ['LeftFingersNub']),
-        22: ('R_clavicle', ['RightCollar', 'Bip01 R Clavicle']),
-        23: ('R_upper_arm', ['RightShoulder', 'Bip01 R UpperArm']),
-        24: ('R_forearm', ['RightElbow', 'Bip01 R Forearm']),
-        25: ('R_hand', ['RightWrist', 'Bip01 R Hand']),
-        26: ('R_finger0', ['RightFingers', 'Bip01 R Finger0']),
+        22: ('RightCollar', ['R_clavicle', 'Bip01 R Clavicle']),
+        23: ('RightShoulder', ['R_upper_arm', 'Bip01 R UpperArm']),
+        24: ('RightElbow', ['R_forearm', 'Bip01 R Forearm']),
+        25: ('RightWrist', ['R_hand', 'Bip01 R Hand']),
+        26: ('RightFingers', ['R_finger0', 'Bip01 R Finger0']),
         27: ('R_finger0Nub', ['RightFingersNub']),
     }
 
@@ -164,6 +165,13 @@ class STGImporter:
         self.context.scene.frame_start = 0
         self.context.scene.frame_end = self.stg_anim.frame_count - 1
 
+        # Handle root bone (Hips) position specially - apply to armature object
+        for track in self.stg_anim.bone_tracks:
+            if track.bone_index == 0 and track.has_position and track.positions:
+                # Apply Hips position to armature object location
+                self._import_armature_location_track(track.positions, action)
+                break
+
         # Import each bone track
         for track in self.stg_anim.bone_tracks:
             # Find matching bone in armature
@@ -172,8 +180,8 @@ class STGImporter:
                 print(f"Warning: No bone found for index {track.bone_index}")
                 continue
 
-            # Import position keyframes
-            if track.has_position and track.positions:
+            # Import position keyframes (skip Hips - handled above)
+            if track.has_position and track.positions and track.bone_index != 0:
                 self._import_position_track(pose_bone, track.positions, action)
 
             # Import rotation keyframes
@@ -252,33 +260,71 @@ class STGImporter:
 
         return None
 
+    def _import_armature_location_track(self, positions: List[tuple], action: bpy.types.Action):
+        """Import Hips position as armature object location.
+
+        DISABLED - Root position causes character breakage.
+        STG root position semantics are not yet understood.
+
+        Args:
+            positions: List of (x, y, z) positions in BES world space (centimeters)
+            action: Blender action
+        """
+        # FIXME: Disabled - applying root position breaks character
+        # Need to understand what STG root positions actually represent
+        return
+
+        data_path = 'location'
+
+        # Create F-curves for X, Y, Z on armature object
+        for i in range(3):
+            # Find or create F-curve
+            fcurve = action.fcurves.find(data_path=data_path, index=i)
+            if not fcurve:
+                fcurve = action.fcurves.new(data_path=data_path, index=i)
+
+            for frame, pos in enumerate(positions):
+                # Convert STG position (cm) to Blender units (m)
+                value = pos[i] * 0.01
+
+                keyframe = fcurve.keyframe_points.insert(frame, value)
+                keyframe.interpolation = 'LINEAR'
+
     def _import_position_track(self, pose_bone: bpy.types.PoseBone,
                                positions: List[tuple], action: bpy.types.Action):
         """Import position keyframes.
 
         Args:
             pose_bone: Target pose bone
-            positions: List of (x, y, z) positions
+            positions: List of (x, y, z) positions in BES world space (centimeters)
             action: Blender action
         """
+        from mathutils import Vector
+
         data_path = f'pose.bones["{pose_bone.name}"].location'
+
+        # Get rest bone position in world space
+        # STG positions are absolute world positions, but Blender pose.bone.location
+        # is relative to the bone's rest position
+        rest_bone = self.armature.data.bones[pose_bone.name]
+        rest_head_world = self.armature.matrix_world @ rest_bone.head_local
 
         # Create F-curves for X, Y, Z
         for i in range(3):
-            fcurve = action.fcurves.new(data_path=data_path, index=i)
+            # Find or create F-curve (avoid duplicates)
+            fcurve = action.fcurves.find(data_path=data_path, index=i)
+            if not fcurve:
+                fcurve = action.fcurves.new(data_path=data_path, index=i)
 
             for frame, pos in enumerate(positions):
-                # Convert position (BES to Blender coordinate system)
-                # BES: Y-up, Blender: Z-up
-                if i == 0:
-                    value = pos[0]  # X stays X
-                elif i == 1:
-                    value = pos[2]  # BES Z -> Blender Y
-                else:
-                    value = pos[1]  # BES Y -> Blender Z
+                # Convert STG absolute position (cm) to Blender units (m)
+                stg_world_pos = Vector((pos[0] * 0.01, pos[1] * 0.01, pos[2] * 0.01))
 
-                # Scale factor (BES units to Blender units)
-                value = value * 0.01  # Centimeters to meters
+                # Calculate delta from rest position
+                # pose.bone.location = world_position - rest_position
+                delta = stg_world_pos - rest_head_world
+
+                value = delta[i]
 
                 keyframe = fcurve.keyframe_points.insert(frame, value)
                 keyframe.interpolation = 'LINEAR'
@@ -299,19 +345,15 @@ class STGImporter:
 
         # Create F-curves for W, X, Y, Z
         for i in range(4):
-            fcurve = action.fcurves.new(data_path=data_path, index=i)
+            # Find or create F-curve (avoid duplicates)
+            fcurve = action.fcurves.find(data_path=data_path, index=i)
+            if not fcurve:
+                fcurve = action.fcurves.new(data_path=data_path, index=i)
 
             for frame, rot in enumerate(rotations):
-                # Convert quaternion (BES to Blender coordinate system)
-                # BES: Y-up, Blender: Z-up
-                if i == 0:
-                    value = rot[0]  # W stays W
-                elif i == 1:
-                    value = rot[1]  # X stays X
-                elif i == 2:
-                    value = rot[3]  # BES Z -> Blender Y
-                else:
-                    value = rot[2]  # BES Y -> Blender Z
+                # Use raw quaternion (no conversion)
+                # BES models are imported with raw coordinates, so animation must match
+                value = rot[i]
 
                 keyframe = fcurve.keyframe_points.insert(frame, value)
                 keyframe.interpolation = 'LINEAR'

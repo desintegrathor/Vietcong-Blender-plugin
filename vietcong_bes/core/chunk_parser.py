@@ -285,6 +285,11 @@ class ChunkParser:
             self._bes_file.skeleton = self._skeleton
             self._bes_file.is_skeletal = True
 
+        # Store ISKE node for roundtrip preservation
+        # This preserves all LOD/damage variant children
+        if self._skeleton is not None:
+            self._skeleton.iske_node = node
+
         # Parse child chunks (same structure as OBJECT)
         while self._reader.position < end:
             chunk_type, chunk_size = self._reader.read_chunk_header()
@@ -359,19 +364,155 @@ class ChunkParser:
             node: Node to add mesh data to
             size: Chunk data size
         """
+        from .bes_types import BESBone, BESSkeleton
+
         start = self._reader.position
 
         # Read the entire chunk data for roundtrip preservation
         raw_data = self._reader.read(size)
 
-        # Store in skeleton if available
-        if self._skeleton is not None:
-            self._skeleton.raw_iske_mesh_data = raw_data
+        # Create skeleton if it doesn't exist yet
+        # This handles cases where ISKE_MESH appears before ISKE chunk
+        if self._skeleton is None:
+            self._skeleton = BESSkeleton(name=node.name)
+            self._bes_file.skeleton = self._skeleton
+            self._bes_file.is_skeletal = True
 
-        # Parse basic info for debugging (optional)
-        # mesh_count is at offset 0
-        # skeleton_filename_len is at offset 4
-        # skeleton_filename starts at offset 8
+        # Store raw data in skeleton
+        self._skeleton.raw_iske_mesh_data = raw_data
+
+        # Parse bone hierarchy from raw data
+        try:
+            bones = self._parse_iske_bone_hierarchy(raw_data)
+            self._skeleton.bones = bones
+            print(f"ISKE: Parsed {len(bones)} bones from hierarchy")
+        except Exception as e:
+            print(f"Warning: Failed to parse ISKE bone hierarchy: {e}")
+            # Continue without bones - raw_data is preserved for roundtrip
+
+    def _parse_iske_bone_hierarchy(self, raw_data: bytes) -> list:
+        """Parse bone hierarchy from ISKE_MESH raw data.
+
+        Args:
+            raw_data: Raw ISKE_MESH chunk data
+
+        Returns:
+            List of BESBone objects with hierarchy
+        """
+        from .bes_types import BESBone
+        import struct
+
+        bones = []
+        offset = 0
+
+        # Parse header
+        mesh_count = struct.unpack_from('<I', raw_data, offset)[0]
+        offset += 4
+
+        skeleton_filename_len = struct.unpack_from('<I', raw_data, offset)[0]
+        offset += 4
+
+        if skeleton_filename_len > 0 and skeleton_filename_len < 256:
+            skeleton_filename = raw_data[offset:offset+skeleton_filename_len].decode('ascii', errors='ignore').rstrip('\x00')
+            offset += skeleton_filename_len
+
+        # Align to 4-byte boundary
+        while offset % 4 != 0:
+            offset += 1
+
+        # Extract all bone names first (to know total count)
+        bone_names = []
+        temp_offset = offset
+        max_search = len(raw_data)
+
+        while temp_offset < max_search:
+            # Look for null-terminated strings (bone names)
+            if 65 <= raw_data[temp_offset] <= 122:  # A-z range
+                start = temp_offset
+                end = temp_offset
+                while end < max_search and raw_data[end] != 0 and 32 <= raw_data[end] <= 126:
+                    end += 1
+
+                if end - start >= 3:
+                    try:
+                        string = raw_data[start:end].decode('ascii')
+                        # Filter likely bone names (letters, underscores, numbers)
+                        clean = string.replace('_', '').replace('0', '').replace('1', '').replace('2', '')
+                        if clean.isalpha() and len(string) >= 3:
+                            # Skip "End_Site" markers for now (they're leaf nodes)
+                            if string != "End_Site":
+                                bone_names.append(string)
+                    except:
+                        pass
+
+                temp_offset = end + 1
+            else:
+                temp_offset += 1
+
+        print(f"ISKE: Found {len(bone_names)} bone names: {bone_names[:10]}...")
+
+        # For now, create bones without full hierarchy parsing
+        # This is a simplified version - full BVH parsing would be more complex
+        for i, name in enumerate(bone_names):
+            bone = BESBone(
+                name=name,
+                parent_index=-1,  # Will be set by hierarchy detection
+                position=(0.0, 0.0, 0.0),
+                rotation=(1.0, 0.0, 0.0, 0.0),
+                scale=(1.0, 1.0, 1.0)
+            )
+            bones.append(bone)
+
+        # Set up basic biped hierarchy based on naming conventions
+        # This is a heuristic approach until we fully parse the BVH structure
+        self._setup_biped_hierarchy(bones)
+
+        return bones
+
+    def _setup_biped_hierarchy(self, bones: list):
+        """Set up basic biped bone hierarchy using naming conventions.
+
+        Args:
+            bones: List of BESBone objects to set up hierarchy for
+        """
+        # Create name-to-index map
+        bone_map = {bone.name: i for i, bone in enumerate(bones)}
+
+        # Define parent relationships based on standard biped naming
+        parent_rules = {
+            'LeftHip': 'Hips',
+            'LeftKnee': 'LeftHip',
+            'LeftAnkle': 'LeftKnee',
+            'LFoot': 'LeftAnkle',
+            'RightHip': 'Hips',
+            'RightKnee': 'RightHip',
+            'RightAnkle': 'RightKnee',
+            'RFoot': 'RightAnkle',
+            'Chest': 'Hips',
+            'JWt': 'Hips',  # Waist joint
+            'Neck': 'Chest',
+            'Head': 'Neck',
+            'LeftCollar': 'Chest',
+            'LeftShoulder': 'LeftCollar',
+            'LeftElbow': 'LeftShoulder',
+            'LeftWrist': 'LeftElbow',
+            'RightCollar': 'Chest',
+            'RightShoulder': 'RightCollar',
+            'RightElbow': 'RightShoulder',
+            'RightWrist': 'RightElbow',
+            'Weapon': 'RightWrist',  # Weapon attachment point
+        }
+
+        # Apply parent relationships
+        for child_name, parent_name in parent_rules.items():
+            if child_name in bone_map and parent_name in bone_map:
+                child_idx = bone_map[child_name]
+                parent_idx = bone_map[parent_name]
+                bones[child_idx].parent_index = parent_idx
+                bones[parent_idx].children.append(child_idx)
+
+        # Hips is root (parent_index remains -1)
+        print(f"ISKE: Set up biped hierarchy with {len([b for b in bones if b.parent_index >= 0])} parented bones")
 
     def _parse_model(self, node: BESNode, size: int):
         """Parse model container chunk (chunk 0x30)."""

@@ -11,6 +11,12 @@
 # Allow README
 !README.md
 
+# Allow local agent/MCP configuration
+!.mcp.json
+!CLAUDE.md
+!AGENTS.md
+!instructions.md
+
 # Exclude __pycache__ and .pyc everywhere
 __pycache__/
 *.pyc

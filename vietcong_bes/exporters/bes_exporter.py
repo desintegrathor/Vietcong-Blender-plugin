@@ -413,10 +413,9 @@ class BESExporter:
         )
         bes_file.is_skeletal = is_skeletal
 
-        # Create preview (placeholder - could be rendered)
-        bes_file.preview = BESPreview()
-        if self.options.get('generate_preview', True):
-            bes_file.preview.pixels = self._generate_preview()
+        # Note: Preview image only exists for version 0006 (rare)
+        # For all other versions (0004, 0005, 0007, 0008, 0010), there is no preview
+        # Preview will be None, and writer will skip it
 
         # Add materials
         bes_file.materials = self._materials
@@ -482,7 +481,36 @@ class BESExporter:
 
         # Create skeleton for metadata
         skeleton = BESSkeleton(name=skeleton_name)
+
+        # Restore raw ISKE_MESH chunk data for roundtrip export
+        # This preserves the complete skeleton hierarchy and transforms
+        if armature_obj and 'bes_raw_iske_mesh_data' in armature_obj:
+            import base64
+            skeleton.raw_iske_mesh_data = base64.b64decode(armature_obj['bes_raw_iske_mesh_data'].encode('ascii'))
+            print(f"DEBUG: Restored {len(skeleton.raw_iske_mesh_data)} bytes of raw ISKE data from armature")
+
+        # Restore complete ISKE node tree for roundtrip preservation
+        # This includes all LOD/damage variant mesh children
+        if armature_obj and 'bes_iske_node' in armature_obj:
+            import pickle, base64
+            pickled = base64.b64decode(armature_obj['bes_iske_node'].encode('ascii'))
+            skeleton.iske_node = pickle.loads(pickled)
+            print(f"DEBUG: Restored ISKE node with {len(skeleton.iske_node.children)} children ({len(pickled)} bytes)")
+
         bes_file.skeleton = skeleton
+
+        # If we have a restored ISKE node, use it directly instead of reconstructing
+        if skeleton.iske_node:
+            # Create root node
+            bes_file.root_node = BESNode(
+                name="Scene Root",
+                name_hash=calculate_name_hash("Scene Root"),
+            )
+            # Use restored ISKE node
+            skeleton.iske_node.parent = bes_file.root_node
+            bes_file.root_node.children.append(skeleton.iske_node)
+            print(f"DEBUG: Using restored ISKE node tree (preserves all LOD/damage data)")
+            return
 
         # Create root node
         bes_file.root_node = BESNode(
@@ -1122,13 +1150,3 @@ class BESExporter:
             count += self._count_faces(child)
 
         return count
-
-    def _generate_preview(self) -> bytes:
-        """Generate 64x64 preview image.
-
-        Returns:
-            BGR pixel data (12288 bytes)
-        """
-        # For now, return empty preview
-        # TODO: Render actual preview from viewport
-        return b'\x80\x80\x80' * (64 * 64)  # Gray preview

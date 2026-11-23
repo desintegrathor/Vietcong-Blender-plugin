@@ -108,9 +108,52 @@ class IMPORT_OT_stg(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
 
+class IMPORT_OT_oct(bpy.types.Operator):
+    """Import Vietcong OCT collision mesh"""
+    bl_idname = "import_scene.oct"
+    bl_label = "Import OCT Collision"
+    bl_description = "Import Vietcong OCT collision mesh"
+    bl_options = {'REGISTER', 'UNDO', 'PRESET'}
+
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    filter_glob: bpy.props.StringProperty(default="*.oct;*.OCT", options={'HIDDEN'})
+    weld_vertices: bpy.props.BoolProperty(
+        name="Weld Vertices",
+        description="Share identical collision vertices for easier editing",
+        default=True,
+    )
+    weld_precision: bpy.props.IntProperty(
+        name="Weld Precision",
+        description="Decimal places used when matching OCT vertex coordinates",
+        default=4,
+        min=0,
+        max=6,
+    )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "weld_vertices")
+        if self.weld_vertices:
+            layout.prop(self, "weld_precision")
+
+    def execute(self, context):
+        from .oct_importer import import_oct
+        return import_oct(
+            context,
+            self.filepath,
+            weld_vertices=self.weld_vertices,
+            weld_precision=self.weld_precision,
+        )
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+
 classes = [
     IMPORT_OT_bes,
     IMPORT_OT_stg,
+    IMPORT_OT_oct,
 ]
 
 
