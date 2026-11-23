@@ -14,6 +14,10 @@ from typing import Optional, Dict, List
 
 from ..core.stg_parser import read_stg_file, STGAnimation, STGBoneTrack
 from ..core.sto_parser import read_sto_file, STOAnimation
+from ..core.anim_math import (
+    DEFAULT_SKELETON_SCALE, engine_to_armature_quat, local_to_pose_basis,
+    quat_conj, quat_rotate, stream_to_skeleton_position,
+)
 
 
 def import_stg(context, filepath: str, armature: bpy.types.Object = None, **options) -> set:
@@ -179,14 +183,8 @@ class STGImporter:
         self.context.scene.frame_start = 0
         self.context.scene.frame_end = self.stg_anim.frame_count - 1
 
-        # Handle root bone (Hips) position specially - apply to armature object
-        for track in self.stg_anim.bone_tracks:
-            if track.bone_index == 0 and track.has_position and track.positions:
-                # Apply Hips position to armature object location
-                self._import_armature_location_track(track.positions, action)
-                break
-
-        # Import each bone track
+        # Import each bone track (a later entry for the same bone replaces an
+        # earlier one, like the engine blend at weight 1)
         for track in self.stg_anim.bone_tracks:
             # Find matching bone in armature
             pose_bone = self._find_pose_bone_for_index(track.bone_index)
@@ -194,8 +192,8 @@ class STGImporter:
                 print(f"Warning: No bone found for index {track.bone_index}")
                 continue
 
-            # Import position keyframes (skip Hips - handled above)
-            if track.has_position and track.positions and track.bone_index != 0:
+            # Import position keyframes (engine: offset added to the bind offset)
+            if track.has_position and track.positions:
                 self._import_position_track(pose_bone, track.positions, action)
 
             # Import rotation keyframes
@@ -274,88 +272,73 @@ class STGImporter:
 
         return None
 
-    def _import_armature_location_track(self, positions: List[tuple], action: bpy.types.Action):
-        """Import Hips position as armature object location.
+    def _rest_quaternion(self, pose_bone) -> tuple:
+        """Armature-space rest rotation of a bone as (w, x, y, z)."""
+        q = self.armature.data.bones[pose_bone.name].matrix_local.to_quaternion()
+        return (q.w, q.x, q.y, q.z)
 
-        DISABLED - Root position causes character breakage.
-        STG root position semantics are not yet understood.
-
-        Args:
-            positions: List of (x, y, z) positions in BES world space (centimeters)
-            action: Blender action
-        """
-        # FIXME: Disabled - applying root position breaks character
-        # Need to understand what STG root positions actually represent
-        return
-
-        data_path = 'location'
-
-        # Create F-curves for X, Y, Z on armature object
-        for i in range(3):
-            # Find or create F-curve
-            fcurve = action.fcurves.find(data_path=data_path, index=i)
-            if not fcurve:
-                fcurve = action.fcurves.new(data_path=data_path, index=i)
-
-            for frame, pos in enumerate(positions):
-                # Convert STG position (cm) to Blender units (m)
-                value = pos[i] * 0.01
-
-                keyframe = fcurve.keyframe_points.insert(frame, value)
-                keyframe.interpolation = 'LINEAR'
+    def _skeleton_scale(self) -> float:
+        return float(self.armature.get('bes_skeleton_scale', DEFAULT_SKELETON_SCALE))
 
     def _import_position_track(self, pose_bone: bpy.types.PoseBone,
                                positions: List[tuple], action: bpy.types.Action):
         """Import position keyframes.
 
+        The engine (PoseNode::Evaluate 0x10105ea0) adds the stream triplet,
+        mapped from BVH Y-up to the skeleton as (x, -z, y), to the bind offset of
+        the node. Blender pose location is that offset in the bone rest frame.
+
         Args:
             pose_bone: Target pose bone
-            positions: List of (x, y, z) positions in BES world space (centimeters)
+            positions: List of raw STG (x, y, z) triplets
             action: Blender action
         """
-        from mathutils import Vector
-
         data_path = f'pose.bones["{pose_bone.name}"].location'
+        rest_q = self._rest_quaternion(pose_bone)
+        inv_rest = quat_conj(rest_q)
+        scale = self._skeleton_scale()
 
-        # Get rest bone position in world space
-        # STG positions are absolute world positions, but Blender pose.bone.location
-        # is relative to the bone's rest position
-        rest_bone = self.armature.data.bones[pose_bone.name]
-        rest_head_world = self.armature.matrix_world @ rest_bone.head_local
+        values = [quat_rotate(inv_rest, stream_to_skeleton_position(pos, scale))
+                  for pos in positions]
 
-        # Create F-curves for X, Y, Z
         for i in range(3):
             # Find or create F-curve (avoid duplicates)
             fcurve = action.fcurves.find(data_path=data_path, index=i)
             if not fcurve:
                 fcurve = action.fcurves.new(data_path=data_path, index=i)
 
-            for frame, pos in enumerate(positions):
-                # Convert STG absolute position (cm) to Blender units (m)
-                stg_world_pos = Vector((pos[0] * 0.01, pos[1] * 0.01, pos[2] * 0.01))
-
-                # Calculate delta from rest position
-                # pose.bone.location = world_position - rest_position
-                delta = stg_world_pos - rest_head_world
-
-                value = delta[i]
-
-                keyframe = fcurve.keyframe_points.insert(frame, value)
+            for frame, value in enumerate(values):
+                keyframe = fcurve.keyframe_points.insert(frame, value[i])
                 keyframe.interpolation = 'LINEAR'
 
     def _import_rotation_track(self, pose_bone: bpy.types.PoseBone,
                                rotations: List[tuple], action: bpy.types.Action):
         """Import rotation keyframes.
 
+        Engine quaternions are local rotations in skeleton axes with the
+        engine convention; they are converted to the Blender pose basis
+        through the rest orientation of the bone (core/anim_math.py).
+
         Args:
             pose_bone: Target pose bone
-            rotations: List of (w, x, y, z) quaternions
+            rotations: List of (w, x, y, z) engine quaternions
             action: Blender action
         """
         # Set rotation mode to quaternion
         pose_bone.rotation_mode = 'QUATERNION'
 
         data_path = f'pose.bones["{pose_bone.name}"].rotation_quaternion'
+        rest_q = self._rest_quaternion(pose_bone)
+
+        values = []
+        previous = None
+        for rot in rotations:
+            q = local_to_pose_basis(engine_to_armature_quat(rot), rest_q)
+            # Keep the sign continuous so Blender's linear curves do not flip
+            if previous is not None and sum(a * b for a, b in zip(q, previous)) < 0.0:
+                q = tuple(-c for c in q)
+            values.append(q)
+            previous = q
 
         # Create F-curves for W, X, Y, Z
         for i in range(4):
@@ -364,12 +347,8 @@ class STGImporter:
             if not fcurve:
                 fcurve = action.fcurves.new(data_path=data_path, index=i)
 
-            for frame, rot in enumerate(rotations):
-                # Use raw quaternion (no conversion)
-                # BES models are imported with raw coordinates, so animation must match
-                value = rot[i]
-
-                keyframe = fcurve.keyframe_points.insert(frame, value)
+            for frame, value in enumerate(values):
+                keyframe = fcurve.keyframe_points.insert(frame, value[i])
                 keyframe.interpolation = 'LINEAR'
 
     def import_events(self, sto_anim: STOAnimation):

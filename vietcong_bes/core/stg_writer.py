@@ -11,59 +11,16 @@ import struct
 import math
 from typing import List, Tuple
 from .stg_parser import STGAnimation, STGBoneTrack
+from .anim_math import engine_quat_to_euler
 
 
 def quaternion_to_euler(w: float, x: float, y: float, z: float) -> Tuple[float, float, float]:
-    """Convert quaternion to Euler angles (degrees).
+    """Convert an engine quaternion back to the STG Euler triplet (degrees).
 
-    Reverses the engine's euler_to_quaternion conversion:
-    - Rotation order: Y * Z * X (intrinsic) = X * Z * Y (extrinsic)
-    - Y and Z angles were negated during conversion
-
-    Args:
-        w, x, y, z: Quaternion components
-
-    Returns:
-        Tuple of (rx, ry, rz) in degrees
+    Exact inverse of EulerQuaternion (logs.dll 0x1008d2a0), see
+    core/anim_math.py engine_quat_to_euler.
     """
-    # Normalize quaternion
-    mag = math.sqrt(w*w + x*x + y*y + z*z)
-    if mag > 0:
-        w, x, y, z = w/mag, x/mag, y/mag, z/mag
-
-    # Convert quaternion to rotation matrix elements
-    # For YZX order extraction
-    m11 = 1.0 - 2.0 * (y*y + z*z)
-    m12 = 2.0 * (x*y - w*z)
-    m13 = 2.0 * (x*z + w*y)
-    m21 = 2.0 * (x*y + w*z)
-    m22 = 1.0 - 2.0 * (x*x + z*z)
-    m23 = 2.0 * (y*z - w*x)
-    m31 = 2.0 * (x*z - w*y)
-    m32 = 2.0 * (y*z + w*x)
-    m33 = 1.0 - 2.0 * (x*x + y*y)
-
-    # Extract YZX Euler angles
-    # Based on: R = Ry * Rz * Rx
-    if abs(m21) < 0.99999:
-        rz = math.asin(max(-1.0, min(1.0, m21)))
-        ry = math.atan2(-m31, m11)
-        rx = math.atan2(-m23, m22)
-    else:
-        # Gimbal lock
-        rz = math.copysign(math.pi / 2, m21)
-        ry = math.atan2(m13, m33)
-        rx = 0.0
-
-    # Convert to degrees
-    RAD_TO_DEG = 180.0 / math.pi
-
-    # Undo the negation that was applied during import
-    rx_deg = rx * RAD_TO_DEG
-    ry_deg = -ry * RAD_TO_DEG  # Was negated
-    rz_deg = -rz * RAD_TO_DEG  # Was negated
-
-    return (rx_deg, ry_deg, rz_deg)
+    return engine_quat_to_euler((w, x, y, z))
 
 
 class STGWriter:

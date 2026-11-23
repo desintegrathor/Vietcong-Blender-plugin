@@ -15,6 +15,10 @@ from ..core.stg_parser import STGAnimation, STGBoneTrack
 from ..core.stg_writer import write_stg_file
 from ..core.sto_parser import STOAnimation, STOEvent
 from ..core.sto_writer import write_sto_file
+from ..core.anim_math import (
+    DEFAULT_SKELETON_SCALE, armature_to_engine_quat, pose_basis_to_local,
+    quat_normalize, quat_rotate, skeleton_to_stream_position,
+)
 
 
 def export_stg(context, filepath: str, armature: bpy.types.Object = None, **options) -> set:
@@ -192,44 +196,32 @@ class STGExporter:
 
             track = bone_tracks[bone_index]
 
-            # Extract position keyframes
+            rest_q = self._rest_quaternion(bone_name)
+            scale = float(self.armature.get('bes_skeleton_scale', DEFAULT_SKELETON_SCALE))
+
+            # Extract position keyframes (pose location is in the bone rest
+            # frame; the stream is BVH Y-up, see core/anim_math.py)
             loc_curves = curves.get('location', [])
             if len(loc_curves) >= 3:
                 track.has_position = True
                 for frame in range(frame_start, frame_end + 1):
-                    # Evaluate F-curves at frame
-                    x = self._evaluate_fcurve(loc_curves, 0, frame)
-                    y = self._evaluate_fcurve(loc_curves, 1, frame)
-                    z = self._evaluate_fcurve(loc_curves, 2, frame)
+                    loc = (self._evaluate_fcurve(loc_curves, 0, frame),
+                           self._evaluate_fcurve(loc_curves, 1, frame),
+                           self._evaluate_fcurve(loc_curves, 2, frame))
+                    offset = quat_rotate(rest_q, loc)
+                    track.positions.append(skeleton_to_stream_position(offset, scale))
 
-                    # Convert from Blender to BES coordinates (Z-up to Y-up)
-                    # Blender: X right, Y forward, Z up
-                    # BES: X right, Y up, Z forward
-                    bx = x * 100.0  # Meters to centimeters
-                    by = z * 100.0  # Blender Z -> BES Y
-                    bz = y * 100.0  # Blender Y -> BES Z
-
-                    track.positions.append((bx, by, bz))
-
-            # Extract rotation keyframes
+            # Extract rotation keyframes (pose basis -> engine local quaternion)
             rot_curves = curves.get('rotation_quaternion', [])
             if len(rot_curves) >= 4:
                 track.has_rotation = True
                 for frame in range(frame_start, frame_end + 1):
-                    # Evaluate F-curves at frame (W, X, Y, Z order)
-                    w = self._evaluate_fcurve(rot_curves, 0, frame)
-                    x = self._evaluate_fcurve(rot_curves, 1, frame)
-                    y = self._evaluate_fcurve(rot_curves, 2, frame)
-                    z = self._evaluate_fcurve(rot_curves, 3, frame)
-
-                    # Convert from Blender to BES coordinates
-                    # Swap Y and Z components
-                    bw = w
-                    bx = x
-                    by = z  # Blender Z -> BES Y
-                    bz = y  # Blender Y -> BES Z
-
-                    track.rotations.append((bw, bx, by, bz))
+                    basis = quat_normalize((self._evaluate_fcurve(rot_curves, 0, frame),
+                                            self._evaluate_fcurve(rot_curves, 1, frame),
+                                            self._evaluate_fcurve(rot_curves, 2, frame),
+                                            self._evaluate_fcurve(rot_curves, 3, frame)))
+                    local = pose_basis_to_local(basis, rest_q)
+                    track.rotations.append(armature_to_engine_quat(local))
 
         anim.bone_tracks = list(bone_tracks.values())
         return anim
@@ -253,6 +245,14 @@ class STGExporter:
             ))
 
         return sto
+
+    def _rest_quaternion(self, bone_name: str) -> tuple:
+        """Armature-space rest rotation of a bone as (w, x, y, z)."""
+        bone = self.armature.data.bones.get(bone_name)
+        if bone is None:
+            return (1.0, 0.0, 0.0, 0.0)
+        q = bone.matrix_local.to_quaternion()
+        return (q.w, q.x, q.y, q.z)
 
     def _get_fps(self) -> float:
         """Frames per second: the exact imported STG rate if known, else the scene rate."""

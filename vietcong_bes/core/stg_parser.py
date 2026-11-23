@@ -29,8 +29,8 @@ STG Format Structure (verified from IDA analysis of logs.dll):
 
 Data size formula: bone_indices_size + num_components * (4 * frame_count + 1)
 
-Rotation order: Y * Z * X (based on IDA analysis)
-Euler angles are converted to quaternions in-engine.
+Euler angles are converted to quaternions in-engine by EulerQuaternion
+(logs.dll 0x1008d2a0), see core/anim_math.py.
 """
 
 import struct
@@ -38,6 +38,7 @@ import math
 from dataclasses import dataclass, field
 from typing import List, Tuple, Optional
 from ..utils.binary_utils import BinaryReader
+from .anim_math import engine_euler_to_quat
 
 
 @dataclass
@@ -69,63 +70,14 @@ class STGAnimation:
         return self.frame_count / self.fps if self.fps > 0 else 0.0
 
 
-def euler_to_quaternion(rx: float, ry: float, rz: float) -> Tuple[float, float, float, float]:
-    """Convert Euler angles (degrees) to quaternion.
+def euler_to_quaternion(a0: float, a1: float, a2: float) -> Tuple[float, float, float, float]:
+    """Convert an STG Euler triplet (degrees) to the engine quaternion (w, x, y, z).
 
-    Matches the engine's conversion:
-    - Rotation order: Y * Z * X
-    - Y and Z angles are negated
-    - Uses half-angles for quaternion
-
-    Args:
-        rx: Rotation around X axis (degrees)
-        ry: Rotation around Y axis (degrees)
-        rz: Rotation around Z axis (degrees)
-
-    Returns:
-        Quaternion as (w, x, y, z)
+    Exactly logs.dll EulerQuaternion 0x1008d2a0: q = Qz(-a2) * Qx(-a1) * Qy(+a0)
+    (Hamilton product). With the BES channel order the triplet is the BVH
+    (Zrotation, Xrotation, Yrotation) of the bone.
     """
-    # Convert to radians and apply half-angle
-    # Engine uses 0.0087266462 = pi/360 = deg_to_rad / 2
-    DEG_TO_HALF_RAD = math.pi / 360.0
-
-    # Engine negates Y and Z
-    half_x = rx * DEG_TO_HALF_RAD
-    half_y = -ry * DEG_TO_HALF_RAD
-    half_z = -rz * DEG_TO_HALF_RAD
-
-    # Create axis quaternions
-    # qy = (cos(half_y), sin(half_y), 0, 0)
-    cy, sy = math.cos(half_y), math.sin(half_y)
-    qy = (cy, sy, 0.0, 0.0)
-
-    # qx = (cos(half_x), 0, sin(half_x), 0)
-    cx, sx = math.cos(half_x), math.sin(half_x)
-    qx = (cx, 0.0, sx, 0.0)
-
-    # qz = (cos(half_z), 0, 0, sin(half_z))
-    cz, sz = math.cos(half_z), math.sin(half_z)
-    qz = (cz, 0.0, 0.0, sz)
-
-    # Multiply: result = qz * qy
-    def quat_mul(a, b):
-        w = a[0]*b[0] - a[1]*b[1] - a[2]*b[2] - a[3]*b[3]
-        x = a[1]*b[0] + a[0]*b[1] + a[3]*b[2] - a[2]*b[3]
-        y = a[2]*b[0] + a[0]*b[2] + a[1]*b[3] - a[3]*b[1]
-        z = a[3]*b[0] + a[0]*b[3] + a[2]*b[1] - a[1]*b[2]
-        return (w, x, y, z)
-
-    # Order: Y * Z * X (from engine analysis)
-    temp = quat_mul(qz, qy)
-    result = quat_mul(temp, qx)
-
-    # Clean up near-zero values (engine does this)
-    def clean(v):
-        if abs(v) < 0.0001:
-            return 0.0
-        return v
-
-    return (clean(result[0]), clean(result[1]), clean(result[2]), clean(result[3]))
+    return engine_euler_to_quat(a0, a1, a2)
 
 
 class STGParser:
