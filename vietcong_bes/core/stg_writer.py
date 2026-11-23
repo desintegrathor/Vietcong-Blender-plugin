@@ -10,7 +10,7 @@ Writes Vietcong STG animation files (Ptero-Engine-II Animation data).
 import struct
 import math
 from typing import List, Tuple
-from .stg_parser import STGAnimation, STGBoneTrack
+from .stg_parser import STGAnimation, STGBoneTrack, euler_to_quaternion
 from .anim_math import engine_quat_to_euler
 
 
@@ -46,31 +46,34 @@ class STGWriter:
             self._write_to_file(f)
 
     def _write_to_file(self, f):
-        """Write animation data to file object."""
-        # Prepare track data
-        position_tracks = []
-        rotation_tracks = []
+        """Write animation data to file object.
 
+        One index entry per track, in track order. Each entry writes its own
+        triplets (position and/or rotation, in its stored order), which is
+        how the engine consumes them: every index entry takes the channels of
+        its bone (WeightedBlendSampler::Blend 0x101057b0).
+        """
+        entries = []  # (track, ['pos'/'rot' ...])
         for track in self.anim.bone_tracks:
-            if track.has_position and track.positions:
-                position_tracks.append(track)
-            if track.has_rotation and track.rotations:
-                rotation_tracks.append(track)
+            kinds = []
+            if track.has_position:
+                kinds.append('pos')
+            if track.has_rotation:
+                kinds.append('rot')
+            if not track.position_first:
+                kinds.reverse()
+            if kinds:
+                entries.append((track, kinds))
 
-        # Build bone_indices (only for rotation tracks, position is always bone 0)
-        bone_indices = bytes([t.bone_index for t in rotation_tracks])
+        bone_indices = bytes([t.bone_index for t, _kinds in entries])
 
-        # Build bone_types (triplets)
-        # Position tracks: 0, 1, 2
-        # Rotation tracks: 3, 4, 5
+        # Types per triplet: position 0, 1, 2 / rotation 3, 4, 5
         bone_types = bytearray()
-        for _ in position_tracks:
-            bone_types.extend([0, 1, 2])
-        for _ in rotation_tracks:
-            bone_types.extend([3, 4, 5])
+        for _track, kinds in entries:
+            for kind in kinds:
+                bone_types.extend([0, 1, 2] if kind == 'pos' else [3, 4, 5])
 
-        num_tracks = len(position_tracks) + len(rotation_tracks)
-        num_components = num_tracks * 3
+        num_components = len(bone_types)
 
         # Write header
         f.write(self.MAGIC)
@@ -86,25 +89,39 @@ class STGWriter:
         # Write bone types
         f.write(bytes(bone_types))
 
+        # Euler triplets: reuse the ones read from the file while they still
+        # describe the stored quaternions (exact round trip)
+        eulers = {}
+        for track, kinds in entries:
+            if 'rot' in kinds:
+                eulers[id(track)] = self._track_eulers(track)
+
         # Write frame data
         for frame_idx in range(self.anim.frame_count):
-            # Position tracks first
-            for track in position_tracks:
-                if frame_idx < len(track.positions):
-                    pos = track.positions[frame_idx]
-                else:
-                    pos = (0.0, 0.0, 0.0)
-                f.write(struct.pack('<fff', pos[0], pos[1], pos[2]))
+            for track, kinds in entries:
+                for kind in kinds:
+                    if kind == 'pos':
+                        if frame_idx < len(track.positions):
+                            pos = track.positions[frame_idx]
+                        else:
+                            pos = (0.0, 0.0, 0.0)
+                        f.write(struct.pack('<fff', pos[0], pos[1], pos[2]))
+                    else:
+                        values = eulers[id(track)]
+                        euler = values[frame_idx] if frame_idx < len(values) else (0.0, 0.0, 0.0)
+                        f.write(struct.pack('<fff', euler[0], euler[1], euler[2]))
 
-            # Rotation tracks
-            for track in rotation_tracks:
-                if frame_idx < len(track.rotations):
-                    quat = track.rotations[frame_idx]
-                    # Convert quaternion back to Euler angles
-                    euler = quaternion_to_euler(quat[0], quat[1], quat[2], quat[3])
-                else:
-                    euler = (0.0, 0.0, 0.0)
-                f.write(struct.pack('<fff', euler[0], euler[1], euler[2]))
+    @staticmethod
+    def _track_eulers(track) -> list:
+        result = []
+        for i, quat in enumerate(track.rotations):
+            if i < len(track.eulers):
+                stored = track.eulers[i]
+                if euler_to_quaternion(*stored) == tuple(quat):
+                    result.append(stored)
+                    continue
+            result.append(quaternion_to_euler(quat[0], quat[1], quat[2], quat[3]))
+        return result
 
 
 def write_stg_file(filepath: str, anim: STGAnimation):

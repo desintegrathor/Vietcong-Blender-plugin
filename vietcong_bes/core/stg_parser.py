@@ -36,19 +36,27 @@ Euler angles are converted to quaternions in-engine by EulerQuaternion
 import struct
 import math
 from dataclasses import dataclass, field
-from typing import List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional
 from ..utils.binary_utils import BinaryReader
 from .anim_math import engine_euler_to_quat
 
 
 @dataclass
 class STGBoneTrack:
-    """Animation track for a single bone."""
-    bone_index: int
+    """One entry of the STG index table (an engine bone slot) and its data.
+
+    The same slot may appear in several entries; the engine blends them in
+    file order (WeightedBlendSampler::Blend 0x101057b0).
+    """
+    bone_index: int  # engine slot
     has_position: bool = False
     has_rotation: bool = False
-    positions: List[Tuple[float, float, float]] = field(default_factory=list)
+    positions: List[Tuple[float, float, float]] = field(default_factory=list)  # raw stream triplets
     rotations: List[Tuple[float, float, float, float]] = field(default_factory=list)  # Quaternions
+    position_first: bool = True  # triplet order inside the entry
+    # Euler triplets as read (degrees); the writer uses them when they still
+    # match `rotations`, so an unedited file is written back byte for byte
+    eulers: List[Tuple[float, float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -70,6 +78,16 @@ class STGAnimation:
         return self.frame_count / self.fps if self.fps > 0 else 0.0
 
 
+def triplet_kind(type_byte: int) -> str:
+    """Kind of an STG triplet by its first type byte (c_ske_stream::Load):
+    0..2 position, 3..5 Euler rotation, anything else is skipped."""
+    if type_byte <= 2:
+        return 'pos'
+    if type_byte <= 5:
+        return 'rot'
+    return 'skip'
+
+
 def euler_to_quaternion(a0: float, a1: float, a2: float) -> Tuple[float, float, float, float]:
     """Convert an STG Euler triplet (degrees) to the engine quaternion (w, x, y, z).
 
@@ -86,8 +104,16 @@ class STGParser:
     MAGIC_NEW = b'STG\xFF'  # 0xFF475453 little-endian
     MAGIC_OLD = b'STGI'     # 0x49475453 little-endian
 
-    def __init__(self, filepath: str):
+    def __init__(self, filepath: str, node_layouts: Optional[Dict[int, List[int]]] = None):
+        """
+        Args:
+            filepath: STG file
+            node_layouts: optional {slot: channel types} from the BES skeleton
+                (0/1/2 = position channel, 6 = rotation), which decides how many
+                triplets each index entry consumes, as in the engine.
+        """
         self.filepath = filepath
+        self.node_layouts = node_layouts or {}
         self._reader: Optional[BinaryReader] = None
 
     def parse(self) -> STGAnimation:
@@ -136,66 +162,55 @@ class STGParser:
         anim.raw_bone_types = self._reader.read(num_components)
         bone_types = list(anim.raw_bone_types)
 
-        # Calculate number of animation tracks (triplets)
-        num_tracks = num_components // 3
+        # Number of triplets per frame
+        num_triplets = num_components // 3
+        kinds = [triplet_kind(bone_types[t * 3]) for t in range(num_triplets)]
 
-        # Create bone tracks
-        # Track mapping: first track with position goes to bone 0,
-        # then rotation tracks map to bone_indices in order
-        bone_track_map = {}  # bone_index -> STGBoneTrack
-        track_to_bone = []  # track_index -> bone_index
-
-        bone_idx_ptr = 0
-        for track_idx in range(num_tracks):
-            type_offset = track_idx * 3
-            t0 = bone_types[type_offset]
-
-            if t0 in (0, 1, 2):
-                # Position track - always for bone 0 (root)
-                bone_idx = 0
+        # Each index entry consumes the channels of its bone in the BES
+        # skeleton (Blend 0x101057b0 uses the node channel count); without the
+        # skeleton a position triplet is followed by the rotation of the same
+        # bone (all shipped files).
+        entries = []  # (track, [triplet indices])
+        cursor = 0
+        for slot in bone_indices:
+            if cursor >= num_triplets:
+                break
+            layout = self.node_layouts.get(slot)
+            if layout is not None:
+                want = sum(1 for t in layout if t == 6) + (1 if any(t < 3 for t in layout) else 0)
+            elif kinds[cursor] == 'pos' and cursor + 1 < num_triplets and kinds[cursor + 1] == 'rot':
+                want = 2
             else:
-                # Rotation track - get bone from bone_indices
-                if bone_idx_ptr < len(bone_indices):
-                    bone_idx = bone_indices[bone_idx_ptr]
-                    bone_idx_ptr += 1
-                else:
-                    bone_idx = 0  # Fallback
-
-            track_to_bone.append(bone_idx)
-
-            if bone_idx not in bone_track_map:
-                bone_track_map[bone_idx] = STGBoneTrack(bone_index=bone_idx)
-
-            track = bone_track_map[bone_idx]
-            if t0 in (0, 1, 2):
-                track.has_position = True
-            elif t0 in (3, 4, 5):
-                track.has_rotation = True
+                want = 1
+            used = list(range(cursor, min(cursor + want, num_triplets)))
+            cursor += len(used)
+            track = STGBoneTrack(bone_index=slot)
+            track.has_position = any(kinds[t] == 'pos' for t in used)
+            track.has_rotation = any(kinds[t] == 'rot' for t in used)
+            track.position_first = not used or kinds[used[0]] != 'rot'
+            entries.append((track, used))
+        if cursor < num_triplets:
+            print(f"Warning: {num_triplets - cursor} STG triplets without index entry in {self.filepath}")
 
         # Read frame data
+        owner = {}
+        for track, used in entries:
+            for t in used:
+                owner[t] = track
         for frame in range(anim.frame_count):
-            for track_idx in range(num_tracks):
-                type_offset = track_idx * 3
-                t0 = bone_types[type_offset]
-                bone_idx = track_to_bone[track_idx]
-                track = bone_track_map[bone_idx]
+            values = struct.unpack('<%df' % num_components, self._reader.read(4 * num_components))
+            for t in range(num_triplets):
+                triplet = tuple(values[t * 3:t * 3 + 3])
+                track = owner.get(t)
+                if track is None or kinds[t] == 'skip':
+                    continue
+                if kinds[t] == 'pos':
+                    track.positions.append(triplet)
+                else:
+                    track.eulers.append(triplet)
+                    track.rotations.append(euler_to_quaternion(*triplet))
 
-                if t0 in (0, 1, 2):
-                    # Position data (3 floats)
-                    x = self._reader.read_float()
-                    y = self._reader.read_float()
-                    z = self._reader.read_float()
-                    track.positions.append((x, y, z))
-                elif t0 in (3, 4, 5):
-                    # Rotation data (3 floats - euler degrees)
-                    rx = self._reader.read_float()
-                    ry = self._reader.read_float()
-                    rz = self._reader.read_float()
-                    # Convert to quaternion
-                    quat = euler_to_quaternion(rx, ry, rz)
-                    track.rotations.append(quat)
-
-        anim.bone_tracks = list(bone_track_map.values())
+        anim.bone_tracks = [track for track, _used in entries]
         return anim
 
     def _parse_old_format(self, anim: STGAnimation) -> STGAnimation:
@@ -210,14 +225,15 @@ class STGParser:
         raise NotImplementedError("Old STG format (STGI) not yet implemented")
 
 
-def read_stg_file(filepath: str) -> STGAnimation:
+def read_stg_file(filepath: str, node_layouts: Optional[Dict[int, List[int]]] = None) -> STGAnimation:
     """Read and parse an STG animation file.
 
     Args:
         filepath: Path to STG file
+        node_layouts: optional {slot: channel types} from the BES skeleton
 
     Returns:
         Parsed STGAnimation object
     """
-    parser = STGParser(filepath)
+    parser = STGParser(filepath, node_layouts)
     return parser.parse()

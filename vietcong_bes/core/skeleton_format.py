@@ -68,6 +68,38 @@ def slot_for_name(name: str, parent_slot: Optional[int]) -> int:
     return OTHER_SLOT
 
 
+def channel_layout(channels: List[int]) -> Tuple[int, List[int]]:
+    """(pose buffer offset, channel types) as SetName in Fn1008f8d0 derives them.
+
+    Types: 0/1/2 = position x/y/z channel, 6 = rotation (one quaternion).
+    """
+    keys = [c & 0xFFFF for c in channels]
+    types: List[int] = []
+    previous = 0
+    grouped = False
+    for step in range(6):
+        if not keys[step]:
+            continue
+        selected = 0
+        minimum = 0xFFFF
+        for probe in range(6):
+            if keys[probe] and previous < keys[probe] < minimum:
+                minimum = keys[probe]
+                selected = probe
+        previous = minimum
+        if selected < 3:
+            types.append(selected)
+        elif not grouped:
+            grouped = True
+            types.append(6)
+    nonzero = [k for k in keys if k]
+    if not nonzero:
+        return (0, [])
+    code = min(nonzero) - 1
+    offset = ((code - 3) // 3) * 16 + 12 if code >= 3 else code * 4
+    return (offset, types)
+
+
 @dataclass
 class SkinRecord:
     ordinal: int
@@ -108,35 +140,8 @@ class SkeletonBone:
         return (self.matrix2[12], self.matrix2[13], self.matrix2[14])
 
     def channel_layout(self) -> Tuple[int, List[int]]:
-        """(pose buffer offset, channel types) as SetName in Fn1008f8d0 derives them.
-
-        Types: 0/1/2 = position x/y/z channel, 6 = rotation (one quaternion).
-        """
-        keys = [c & 0xFFFF for c in self.channels]
-        types: List[int] = []
-        previous = 0
-        grouped = False
-        for step in range(6):
-            if not keys[step]:
-                continue
-            selected = 0
-            minimum = 0xFFFF
-            for probe in range(6):
-                if keys[probe] and previous < keys[probe] < minimum:
-                    minimum = keys[probe]
-                    selected = probe
-            previous = minimum
-            if selected < 3:
-                types.append(selected)
-            elif not grouped:
-                grouped = True
-                types.append(6)
-        nonzero = [k for k in keys if k]
-        if not nonzero:
-            return (0, [])
-        code = min(nonzero) - 1
-        offset = ((code - 3) // 3) * 16 + 12 if code >= 3 else code * 4
-        return (offset, types)
+        """(pose buffer offset, channel types), see channel_layout()."""
+        return channel_layout(self.channels)
 
 
 @dataclass

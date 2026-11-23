@@ -8,13 +8,14 @@ Imports Vietcong STG animation files into Blender.
 """
 
 import bpy
+import json
 import math
 from mathutils import Quaternion, Vector, Euler
 from typing import Optional, Dict, List
 
 from ..core.stg_parser import read_stg_file, STGAnimation, STGBoneTrack
 from ..core.sto_parser import read_sto_file, STOAnimation
-from ..core.skeleton_format import slot_for_name
+from ..core.skeleton_format import OTHER_SLOT, channel_layout, slot_for_name
 from ..core.anim_math import (
     DEFAULT_SKELETON_SCALE, engine_to_armature_quat, local_to_pose_basis,
     quat_conj, quat_rotate, stream_to_skeleton_position,
@@ -34,9 +35,6 @@ def import_stg(context, filepath: str, armature: bpy.types.Object = None, **opti
         {'FINISHED'} on success, {'CANCELLED'} on failure
     """
     try:
-        # Parse STG file
-        stg_anim = read_stg_file(filepath)
-
         # Find target armature
         if armature is None:
             armature = find_armature(context)
@@ -44,6 +42,10 @@ def import_stg(context, filepath: str, armature: bpy.types.Object = None, **opti
         if armature is None:
             print("STG Import Error: No armature found")
             return {'CANCELLED'}
+
+        # Parse STG file; the BES channel layout of each bone decides how many
+        # triplets an index entry consumes
+        stg_anim = read_stg_file(filepath, armature_channel_layouts(armature))
 
         # Create importer instance
         importer = STGImporter(context, stg_anim, armature, options)
@@ -64,6 +66,17 @@ def import_stg(context, filepath: str, armature: bpy.types.Object = None, **opti
         import traceback
         traceback.print_exc()
         return {'CANCELLED'}
+
+
+def armature_channel_layouts(armature) -> Dict[int, List[int]]:
+    """{engine slot: channel types} of bones imported from a BES skeleton."""
+    layouts = {}
+    for bone in armature.data.bones:
+        if 'bes_slot' in bone and 'bes_channels' in bone:
+            slot = int(bone['bes_slot'])
+            if slot != OTHER_SLOT:
+                layouts.setdefault(slot, channel_layout(list(bone['bes_channels']))[1])
+    return layouts
 
 
 def set_scene_fps(scene, fps: float):
@@ -285,7 +298,9 @@ class STGImporter:
         while len(action.pose_markers) > 0:
             action.pose_markers.remove(action.pose_markers[0])
 
-        # Add markers for each event
+        # Add markers for each event; the other event fields (bone, particle,
+        # character event, sound) and the exact time are kept on the action
+        stored = []
         for event in sto_anim.events:
             # Calculate frame from time
             frame = int(round(event.time * self.stg_anim.fps))
@@ -293,6 +308,13 @@ class STGImporter:
             # Create pose marker
             marker = action.pose_markers.new(event.name)
             marker.frame = frame
+            stored.append({
+                'name': event.name, 'frame': frame, 'time': event.time,
+                'bone': event.bone, 'particle': event.particle,
+                'char_event': event.char_event, 'word20': event.word20,
+                'sound': event.sound, 'name_raw': event.name_raw.hex(),
+            })
+        action['bes_sto_events'] = json.dumps(stored)
 
 
 def register():

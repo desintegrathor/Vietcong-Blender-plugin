@@ -37,18 +37,17 @@ class STOWriter:
         f.write(struct.pack('<I', self.anim.version))
         f.write(struct.pack('<I', len(self.anim.events)))
 
-        # Write events
+        # Write events (40-byte records, see sto_parser.py)
         for event in self.anim.events:
-            # Name (20 bytes, null-padded)
-            name_bytes = event.name.encode('ascii', errors='replace')[:19]
-            name_bytes = name_bytes.ljust(20, b'\x00')
-            f.write(name_bytes)
-
-            # Time (float)
+            name_bytes = event.name.encode('ascii', errors='replace')[:15]
+            raw = event.name_raw
+            if len(raw) == 16 and raw.split(b'\x00')[0] == name_bytes:
+                f.write(raw)
+            else:
+                f.write(name_bytes.ljust(16, b'\x00'))
+            f.write(struct.pack('<I', event.bone))
             f.write(struct.pack('<f', event.time))
-
-            # Data (4 uint32)
-            f.write(struct.pack('<4I', *event.data))
+            f.write(struct.pack('<4I', event.particle, event.char_event, event.word20, event.sound))
 
 
 def write_sto_file(filepath: str, anim: STOAnimation):
