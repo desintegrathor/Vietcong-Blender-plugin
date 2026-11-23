@@ -138,14 +138,12 @@ class STGExporter:
         frame_end = int(self.context.scene.frame_end)
         frame_count = frame_end - frame_start + 1
 
-        # Calculate duration and FPS
-        fps = self.context.scene.render.fps / self.context.scene.render.fps_base
-        duration = (frame_count - 1) / fps if fps > 0 else 0.0
+        # STG header +0x08 is frames per second
+        fps = self._get_fps()
 
         anim = STGAnimation(
             filename=os.path.basename(action.name),
             version=1,
-            duration=duration,
             frame_count=frame_count,
             fps=fps
         )
@@ -239,7 +237,7 @@ class STGExporter:
     def export_events(self) -> STOAnimation:
         """Export pose markers as STO events."""
         action = self.action
-        fps = self.context.scene.render.fps / self.context.scene.render.fps_base
+        fps = self._get_fps()
 
         sto = STOAnimation(
             filename=os.path.basename(action.name),
@@ -255,6 +253,13 @@ class STGExporter:
             ))
 
         return sto
+
+    def _get_fps(self) -> float:
+        """Frames per second: the exact imported STG rate if known, else the scene rate."""
+        stored = self.action.get('bes_stg_fps')
+        if stored:
+            return float(stored)
+        return self.context.scene.render.fps / self.context.scene.render.fps_base
 
     def _get_bone_index(self, bone_name: str) -> Optional[int]:
         """Get STG bone index for bone name."""

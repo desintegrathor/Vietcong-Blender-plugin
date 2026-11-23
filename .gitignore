@@ -8,6 +8,10 @@
 !vietcong_bes/
 !vietcong_bes/**
 
+# Allow the Blender-free test scripts (only .py; game assets stay in tests/, ignored)
+!engine_tests/
+!engine_tests/*.py
+
 # Allow README
 !README.md
 

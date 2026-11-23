@@ -61,6 +61,19 @@ def import_stg(context, filepath: str, armature: bpy.types.Object = None, **opti
         return {'CANCELLED'}
 
 
+def set_scene_fps(scene, fps: float):
+    """Set scene.render.fps / fps_base so that their ratio equals fps."""
+    if fps <= 0:
+        return
+    nearest = round(fps)
+    if nearest >= 1 and abs(fps - nearest) < 1e-3:
+        scene.render.fps = int(nearest)
+        scene.render.fps_base = 1.0
+    else:
+        scene.render.fps = int(math.ceil(fps))
+        scene.render.fps_base = scene.render.fps / fps
+
+
 def find_armature(context) -> Optional[bpy.types.Object]:
     """Find armature in scene.
 
@@ -156,10 +169,11 @@ class STGImporter:
         self.armature.animation_data_create()
         self.armature.animation_data.action = action
 
-        # Set scene FPS
-        self.context.scene.render.fps = int(round(self.stg_anim.fps))
-        if self.stg_anim.fps > 0:
-            self.context.scene.render.fps_base = 1.0
+        # Set scene FPS from the STG header (+0x08 is frames per second).
+        # Non-integer rates (12.5) use fps_base; the exact value is kept on the
+        # action for re-export.
+        set_scene_fps(self.context.scene, self.stg_anim.fps)
+        action['bes_stg_fps'] = float(self.stg_anim.fps)
 
         # Set frame range
         self.context.scene.frame_start = 0

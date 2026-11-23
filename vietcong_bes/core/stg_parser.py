@@ -10,7 +10,9 @@ STG Format Structure (verified from IDA analysis of logs.dll):
 - Header (24 bytes):
   - Magic: "STG\xFF" (4 bytes)
   - Version: uint32 (0 or 1)
-  - Animation length: float (seconds)
+  - Frames per second: float (logs.dll c_ske_stream::Load 0x10107ae0 stores it
+    unchanged; the sampler 0x101057b0 computes frame = fps * time and game.dll
+    0x10084f80 computes the length as frames / fps)
   - Frame count: uint32 (actual count)
   - Num components: uint32 (number of type bytes = triplets * 3)
   - Bone indices size: uint32 (number of bone index bytes)
@@ -53,14 +55,18 @@ class STGAnimation:
     """Parsed STG animation data."""
     filename: str = ''
     version: int = 1
-    duration: float = 0.0  # In seconds
+    fps: float = 25.0  # Header +0x08 (frames per second)
     frame_count: int = 0
-    fps: float = 30.0  # Assumed FPS
     bone_tracks: List[STGBoneTrack] = field(default_factory=list)
 
     # Raw data for roundtrip
     raw_bone_indices: bytes = b''
     raw_bone_types: bytes = b''
+
+    @property
+    def duration(self) -> float:
+        """Playback length in seconds (game.dll 0x10084f80: frames / fps)."""
+        return self.frame_count / self.fps if self.fps > 0 else 0.0
 
 
 def euler_to_quaternion(rx: float, ry: float, rz: float) -> Tuple[float, float, float, float]:
@@ -160,19 +166,15 @@ class STGParser:
             raise ValueError(f"Unsupported STG version: {anim.version}")
 
         # Header structure (verified from IDA analysis):
-        # 0x08: animation_length (float) - duration in seconds
+        # 0x08: fps (float) - frames per second
         # 0x0C: frame_count (uint32) - actual frame count
         # 0x10: num_components (uint32) - number of type bytes (triplets * 3)
         # 0x14: bone_indices_size (uint32) - number of bone index bytes
 
-        anim.duration = self._reader.read_float()
+        anim.fps = self._reader.read_float()
         anim.frame_count = self._reader.read_uint32()  # Actual count (not minus 1!)
         num_components = self._reader.read_uint32()
         bone_indices_size = self._reader.read_uint32()
-
-        # Calculate FPS from duration and frame count
-        if anim.duration > 0 and anim.frame_count > 1:
-            anim.fps = (anim.frame_count - 1) / anim.duration
 
         # Read bone indices
         anim.raw_bone_indices = self._reader.read(bone_indices_size)

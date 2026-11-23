@@ -118,7 +118,7 @@ class STGWriter:
         # Write header
         f.write(self.MAGIC)
         f.write(struct.pack('<I', self.anim.version))
-        f.write(struct.pack('<f', self.anim.duration))
+        f.write(struct.pack('<f', self.anim.fps))  # +0x08 frames per second
         f.write(struct.pack('<I', self.anim.frame_count))
         f.write(struct.pack('<I', num_components))
         f.write(struct.pack('<I', len(bone_indices)))
