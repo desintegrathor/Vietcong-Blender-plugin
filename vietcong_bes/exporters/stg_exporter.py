@@ -15,6 +15,7 @@ from ..core.stg_parser import STGAnimation, STGBoneTrack
 from ..core.stg_writer import write_stg_file
 from ..core.sto_parser import STOAnimation, STOEvent
 from ..core.sto_writer import write_sto_file
+from ..core.skeleton_format import OTHER_SLOT, slot_for_name
 from ..core.anim_math import (
     DEFAULT_SKELETON_SCALE, armature_to_engine_quat, pose_basis_to_local,
     quat_normalize, quat_rotate, skeleton_to_stream_position,
@@ -88,37 +89,8 @@ def find_armature(context) -> Optional[bpy.types.Object]:
 class STGExporter:
     """Blender to STG animation exporter."""
 
-    # Reverse mapping from bone name to STG index
-    BONE_NAME_TO_INDEX = {
-        'pelvis': 0, 'Hips': 0, 'Root': 0, 'Bip01': 0,
-        'L_thigh': 1, 'LeftHip': 1,
-        'L_calf': 2, 'LeftKnee': 2,
-        'L_foot': 3, 'LeftAnkle': 3, 'LFoot': 3,
-        'L_toe0': 4, 'LToe': 4,
-        'L_toe0Nub': 5, 'LToeNub': 5,
-        'R_thigh': 6, 'RightHip': 6,
-        'R_calf': 7, 'RightKnee': 7,
-        'R_foot': 8, 'RightAnkle': 8, 'RFoot': 8,
-        'R_toe0': 9, 'RToe': 9,
-        'R_toe0Nub': 10, 'RToeNub': 10,
-        'spine': 11, 'Chest': 11,
-        'spine1': 12, 'Chest2': 12,
-        'neck': 13, 'Neck': 13,
-        'head': 14, 'Head': 14,
-        'headNub': 15, 'HeadTop': 15,
-        'L_clavicle': 16, 'LeftCollar': 16,
-        'L_upper_arm': 17, 'LeftShoulder': 17,
-        'L_forearm': 18, 'LeftElbow': 18,
-        'L_hand': 19, 'LeftWrist': 19,
-        'L_finger0': 20, 'LeftFingers': 20,
-        'L_finger0Nub': 21, 'LeftFingersNub': 21,
-        'R_clavicle': 22, 'RightCollar': 22,
-        'R_upper_arm': 23, 'RightShoulder': 23,
-        'R_forearm': 24, 'RightElbow': 24,
-        'R_hand': 25, 'RightWrist': 25,
-        'R_finger0': 26, 'RightFingers': 26,
-        'R_finger0Nub': 27, 'RightFingersNub': 27,
-    }
+    # STG index tables hold engine bone slots (logs.dll Fn1008f8d0), see
+    # core/skeleton_format.py NAMED_SLOTS.
 
     def __init__(self, context, armature: bpy.types.Object, options: dict):
         """Initialize exporter.
@@ -262,23 +234,17 @@ class STGExporter:
         return self.context.scene.render.fps / self.context.scene.render.fps_base
 
     def _get_bone_index(self, bone_name: str) -> Optional[int]:
-        """Get STG bone index for bone name."""
-        # Direct lookup
-        if bone_name in self.BONE_NAME_TO_INDEX:
-            return self.BONE_NAME_TO_INDEX[bone_name]
-
-        # Case-insensitive lookup
-        name_lower = bone_name.lower()
-        for name, idx in self.BONE_NAME_TO_INDEX.items():
-            if name.lower() == name_lower:
-                return idx
-
-        # Partial match
-        for name, idx in self.BONE_NAME_TO_INDEX.items():
-            if name.lower() in name_lower or name_lower in name.lower():
-                return idx
-
-        return None
+        """Engine slot of a Blender bone ('bes_slot', else from the exact name)."""
+        bone = self.armature.data.bones.get(bone_name)
+        if bone is None:
+            return None
+        if 'bes_slot' in bone:
+            return int(bone['bes_slot'])
+        parent_slot = None
+        if bone.parent is not None:
+            parent_slot = slot_for_name(bone.parent.get('bes_name', bone.parent.name), None)
+        slot = slot_for_name(bone.get('bes_name', bone.name), parent_slot)
+        return None if slot == OTHER_SLOT else slot
 
     def _evaluate_fcurve(self, curves: List, index: int, frame: float) -> float:
         """Evaluate F-curve at frame."""

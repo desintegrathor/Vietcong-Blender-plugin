@@ -14,6 +14,7 @@ from typing import Optional, Dict, List
 
 from ..core.stg_parser import read_stg_file, STGAnimation, STGBoneTrack
 from ..core.sto_parser import read_sto_file, STOAnimation
+from ..core.skeleton_format import slot_for_name
 from ..core.anim_math import (
     DEFAULT_SKELETON_SCALE, engine_to_armature_quat, local_to_pose_basis,
     quat_conj, quat_rotate, stream_to_skeleton_position,
@@ -112,40 +113,8 @@ def find_armature(context) -> Optional[bpy.types.Object]:
 class STGImporter:
     """STG to Blender animation importer."""
 
-    # Bone name mapping from STG index to skeleton bone names
-    # Primary names match ISKE bone names from BES files
-    # Alternative names for other skeleton types (3DS Max Biped, etc.)
-    # Format: index -> (primary_name, [alternative_names])
-    BONE_INDEX_MAP = {
-        0: ('Hips', ['pelvis', 'Root', 'Bip01']),
-        1: ('LeftHip', ['L_thigh', 'Bip01 L Thigh']),
-        2: ('LeftKnee', ['L_calf', 'Bip01 L Calf']),
-        3: ('LeftAnkle', ['L_foot', 'LFoot', 'Bip01 L Foot']),
-        4: ('LFoot', ['L_toe0', 'LToe', 'Bip01 L Toe0']),
-        5: ('L_toe0Nub', ['LToeNub']),
-        6: ('RightHip', ['R_thigh', 'Bip01 R Thigh']),
-        7: ('RightKnee', ['R_calf', 'Bip01 R Calf']),
-        8: ('RightAnkle', ['R_foot', 'RFoot', 'Bip01 R Foot']),
-        9: ('RFoot', ['R_toe0', 'RToe', 'Bip01 R Toe0']),
-        10: ('R_toe0Nub', ['RToeNub']),
-        11: ('Chest', ['spine', 'Bip01 Spine']),
-        12: ('htZ', ['spine1', 'Chest2', 'Bip01 Spine1']),
-        13: ('Neck', ['neck', 'Bip01 Neck']),
-        14: ('Head', ['head', 'Bip01 Head']),
-        15: ('HeadTop', ['headNub', 'HeadNub']),
-        16: ('LeftCollar', ['L_clavicle', 'Bip01 L Clavicle']),
-        17: ('LeftShoulder', ['L_upper_arm', 'Bip01 L UpperArm']),
-        18: ('LeftElbow', ['L_forearm', 'Bip01 L Forearm']),
-        19: ('LeftWrist', ['L_hand', 'Bip01 L Hand']),
-        20: ('LeftFingers', ['L_finger0', 'Bip01 L Finger0']),
-        21: ('L_finger0Nub', ['LeftFingersNub']),
-        22: ('RightCollar', ['R_clavicle', 'Bip01 R Clavicle']),
-        23: ('RightShoulder', ['R_upper_arm', 'Bip01 R UpperArm']),
-        24: ('RightElbow', ['R_forearm', 'Bip01 R Forearm']),
-        25: ('RightWrist', ['R_hand', 'Bip01 R Hand']),
-        26: ('RightFingers', ['R_finger0', 'Bip01 R Finger0']),
-        27: ('R_finger0Nub', ['RightFingersNub']),
-    }
+    # STG index tables hold engine bone slots (logs.dll Fn1008f8d0), see
+    # core/skeleton_format.py NAMED_SLOTS.
 
     def __init__(self, context, stg_anim: STGAnimation, armature: bpy.types.Object, options: dict):
         """Initialize importer.
@@ -200,76 +169,27 @@ class STGImporter:
             if track.has_rotation and track.rotations:
                 self._import_rotation_track(pose_bone, track.rotations, action)
 
-    def _build_bone_mapping(self) -> Dict[int, str]:
-        """Build mapping from bone index to bone name.
-
-        Returns:
-            Dict mapping bone index to name
-        """
-        mapping = {}
-
-        # Use armature bone names if available
-        for bone in self.armature.data.bones:
-            # Try to match by common naming patterns
-            name_lower = bone.name.lower()
-
-            for idx, std_name in self.BONE_INDEX_MAP.items():
-                if std_name.lower() in name_lower or name_lower == std_name.lower():
-                    mapping[idx] = bone.name
-                    break
-
-        # Fall back to standard mapping for unmapped bones
-        for idx, name in self.BONE_INDEX_MAP.items():
-            if idx not in mapping:
-                if name in self.armature.data.bones:
-                    mapping[idx] = name
-
-        return mapping
-
-    def _get_bone_names(self, bone_index: int) -> List[str]:
-        """Get all possible bone names for an index.
-
-        Args:
-            bone_index: STG bone index
-
-        Returns:
-            List of bone names (primary + aliases), or empty list
-        """
-        entry = self.BONE_INDEX_MAP.get(bone_index)
-        if entry is None:
-            return []
-        primary, aliases = entry
-        return [primary] + aliases
-
     def _find_pose_bone_for_index(self, bone_index: int) -> Optional[bpy.types.PoseBone]:
-        """Find pose bone by bone index, trying all name aliases.
+        """Find the pose bone for an engine slot.
+
+        Bones imported from a BES skeleton carry their slot ('bes_slot');
+        otherwise the slot is derived from the exact engine bone name.
 
         Args:
-            bone_index: STG bone index
+            bone_index: STG index entry (engine slot)
 
         Returns:
             Pose bone or None
         """
-        names = self._get_bone_names(bone_index)
-
-        for name in names:
-            # Exact match
-            if name in self.armature.pose.bones:
-                return self.armature.pose.bones[name]
-
-            # Case-insensitive match
-            name_lower = name.lower()
-            for pb in self.armature.pose.bones:
-                if pb.name.lower() == name_lower:
-                    return pb
-
-        # Fuzzy partial match as last resort
-        for name in names:
-            name_lower = name.lower()
-            for pb in self.armature.pose.bones:
-                if name_lower in pb.name.lower() or pb.name.lower() in name_lower:
-                    return pb
-
+        for bone in self.armature.data.bones:
+            if bone.get('bes_slot') == bone_index:
+                return self.armature.pose.bones[bone.name]
+        for bone in self.armature.data.bones:
+            parent_slot = None
+            if bone.parent is not None:
+                parent_slot = slot_for_name(bone.parent.get('bes_name', bone.parent.name), None)
+            if 'bes_slot' not in bone and slot_for_name(bone.get('bes_name', bone.name), parent_slot) == bone_index:
+                return self.armature.pose.bones[bone.name]
         return None
 
     def _rest_quaternion(self, pose_bone) -> tuple:

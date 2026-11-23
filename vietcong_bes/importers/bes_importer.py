@@ -1219,6 +1219,7 @@ class BESImporter:
                 edit_bone.use_connect = False
             edit_of[id(ske_bone)] = edit_bone
             created.append((ske_bone, edit_bone.name))
+        self._skeleton_bone_names = {id(b): name for b, name in created}
 
         bpy.ops.object.mode_set(mode='OBJECT')
 
@@ -1598,45 +1599,36 @@ class BESImporter:
             # Store first vertex flags (all should be same for mesh)
             obj['bes_vertex_flags'] = all_vertex_flags[0] if all_vertex_flags else 0
 
-        # Create vertex groups for proper skinning
-        # Map bone indices to bone names and create vertex groups with multi-bone weights
-        if armature_obj and armature_obj.type == 'ARMATURE':
-            # Use stored BES bone order to correctly map bone indices to bone names
-            # This is critical because Blender's armature.data.bones list may not preserve
-            # the original BES file bone order
-            if 'bes_bone_order' in armature_obj:
-                bes_bone_order = json.loads(armature_obj['bes_bone_order'])
-                print(f"DEBUG: Using stored BES bone order ({len(bes_bone_order)} bones) for vertex weight mapping")
-            else:
-                # Fallback to Blender's bone list order (may cause incorrect skinning!)
-                bes_bone_order = [b.name for b in armature_obj.data.bones]
-                print(f"WARNING: No BES bone order stored, using Blender's bone list order (may be incorrect!)")
+        # Create vertex groups from the skin records of the skeleton (0x52).
+        # The records cover both FVF-weighted meshes and plain meshes that the
+        # engine skins on the CPU only. A record in bone C belongs to the vertex
+        # group of the parent of C (COM_MSHDEF_SetMatricesPointers 0x10092320).
+        tree = self.bes_file.skeleton.tree if self.bes_file.skeleton else None
+        if armature_obj and armature_obj.type == 'ARMATURE' and tree is not None and bone_part.ordinal >= 0:
+            from ..core.skeleton_format import object_vertex_weights
 
-            # Collect which bones are actually used by this mesh
-            bones_used = set()
-            for bone_idx_list in all_bone_indices:
-                for bone_idx in bone_idx_list:
-                    if bone_idx > 0:  # Skip 0-padding
-                        bones_used.add(bone_idx)
+            offsets = []
+            total = 0
+            for bes_mesh in bone_part.meshes:
+                offsets.append(total)
+                total += len(bes_mesh.vertices)
 
-            # Create vertex group for each used bone
             vertex_groups = {}
-            for bone_idx in bones_used:
-                if bone_idx < len(bes_bone_order):
-                    bone_name = bes_bone_order[bone_idx]
-                    # Verify that the bone actually exists in the armature
-                    if bone_name in armature_obj.data.bones:
-                        vertex_groups[bone_idx] = obj.vertex_groups.new(name=bone_name)
-                    else:
-                        print(f"WARNING: Bone '{bone_name}' not found in armature for mesh '{obj.name}'")
-                else:
-                    print(f"WARNING: Bone index {bone_idx} out of range for mesh '{obj.name}'")
-
-            # Assign weights to vertex groups (multi-bone skinning)
-            for vert_idx, (bone_idx_list, weight_list) in enumerate(zip(all_bone_indices, all_bone_weights)):
-                for bone_idx, weight in zip(bone_idx_list, weight_list):
-                    if weight > 0.0 and bone_idx in vertex_groups:
-                        vertex_groups[bone_idx].add([vert_idx], weight, 'REPLACE')
+            names = getattr(self, '_skeleton_bone_names', {})
+            for part, verts in object_vertex_weights(tree, bone_part.ordinal).items():
+                if part >= len(offsets):
+                    print(f"WARNING: skin record part {part} out of range for '{obj.name}'")
+                    continue
+                for index, groups in verts.items():
+                    if index >= len(bone_part.meshes[part].vertices):
+                        continue
+                    for bone_id, weight in groups.items():
+                        bone_name = names.get(bone_id)
+                        if bone_name is None or weight <= 0.0:
+                            continue
+                        if bone_name not in vertex_groups:
+                            vertex_groups[bone_name] = obj.vertex_groups.new(name=bone_name)
+                        vertex_groups[bone_name].add([offsets[part] + index], weight, 'ADD')
         else:
             # Fallback: Create single vertex group for visualization (if no armature provided)
             vg = obj.vertex_groups.new(name=bone_part.name)

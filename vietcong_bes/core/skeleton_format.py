@@ -288,3 +288,84 @@ def serialize_skeleton(tree: SkeletonTree) -> bytes:
     parts.extend(_child_bytes(c) for c in tree.children)
     parts.append(tree.trailing)
     return b''.join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Skinning
+# ---------------------------------------------------------------------------
+#
+# A vertex listed in the records of bone C (or carrying palette slot C in its
+# FVF data) is deformed by the pose of the PARENT of C:
+# COM_MSHDEF_SetMatricesPointers 0x10092320 builds palette[i] from
+# bone_i.parent.matrix (the bone itself when it has no parent), and the
+# reader pre-transforms the record vertices with the parent's inverse bind.
+# In Blender terms the vertex group of a bone P collects the records stored
+# in the children of P.
+
+def deforming_bone(bone: SkeletonBone) -> SkeletonBone:
+    """Bone whose pose deforms the records/palette slot of `bone`."""
+    return bone.parent if bone.parent is not None else bone
+
+
+def fvf_influences(weights: List[float], indices: List[int]) -> List[Tuple[int, float]]:
+    """Per-vertex (palette slot, weight) pairs from D3D FVF blend data.
+
+    The FVF stores len(weights) explicit betas plus packed UBYTE4 indices;
+    the last influence carries the implicit weight 1 - sum(weights) (D3D
+    rule, confirmed by the shipped characters). Zero weights are dropped,
+    slot 0 (Hips) is a real bone, not padding.
+    """
+    full = list(weights) + [1.0 - sum(weights)]
+    result = []
+    for i, w in enumerate(full):
+        if i < len(indices) and w > 1e-7:
+            result.append((indices[i], w))
+    return result
+
+
+def encode_fvf_influences(influences: List[Tuple[int, float]], explicit: int) -> Tuple[List[float], List[int]]:
+    """Inverse of fvf_influences: (explicit weights, 4 palette indices).
+
+    `influences` must hold at most explicit + 1 entries (largest first).
+    """
+    influences = list(influences)[:explicit + 1]
+    weights = [w for _slot, w in influences[:explicit]]
+    weights += [0.0] * (explicit - len(weights))
+    indices = [slot for slot, _w in influences] + [0] * 4
+    return weights, indices[:4]
+
+
+def object_vertex_weights(tree: SkeletonTree, ordinal: int) -> Dict[int, Dict[int, Dict[int, float]]]:
+    """Weights of one 0x50 child from the skin records.
+
+    Returns {part: {vertex index: {id(deforming bone): weight}}}; use
+    `bones_by_id(tree)` to resolve the bone ids.
+    """
+    result: Dict[int, Dict[int, Dict[int, float]]] = {}
+    for bone in tree.bones():
+        target = id(deforming_bone(bone))
+        for rec in bone.records:
+            if rec.ordinal != ordinal or rec.part == NO_PART:
+                continue
+            verts = result.setdefault(rec.part, {})
+            for index, weight in zip(rec.indices, rec.weights):
+                groups = verts.setdefault(index & 0xFFFF, {})
+                groups[target] = groups.get(target, 0.0) + weight
+    return result
+
+
+def bones_by_id(tree: SkeletonTree) -> Dict[int, SkeletonBone]:
+    return {id(b): b for b in tree.bones()}
+
+
+def skin_slot_for_group(bone: SkeletonBone) -> Optional[SkeletonBone]:
+    """Child bone whose records/slot carry the vertex group of `bone`.
+
+    The child that already holds the most records wins (the engine result is
+    the same for every child, see deforming_bone); a bone without children
+    (End_Site, Weapon) cannot own a vertex group except the root itself.
+    """
+    kids = bone.bone_children
+    if not kids:
+        return bone if bone.parent is None else None
+    return max(kids, key=lambda c: (len(c.records), -kids.index(c)))
