@@ -16,7 +16,7 @@ Features:
 bl_info = {
     "name": "Vietcong BES Format",
     "author": "Vietcong Blender Tools Contributors",
-    "version": (1, 0, 0),
+    "version": (1, 2, 0),
     "blender": (4, 0, 0),
     "location": "File > Import/Export > Vietcong BES (.bes)",
     "description": "Import and Export Vietcong BES model files",
