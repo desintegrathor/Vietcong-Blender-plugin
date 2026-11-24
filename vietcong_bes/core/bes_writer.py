@@ -10,6 +10,7 @@ High-level writer for BES files that handles header, preview, and chunk writing.
 from typing import Optional, List
 from ..utils.binary_utils import BinaryWriter, ChunkBuilder
 from .bes_reader import BESReader
+from .surface_codes import pteromat_bytes
 from .constants import (
     BES_MAGIC,
     BES_VERSION_8,
@@ -290,10 +291,10 @@ class BESWriter:
 
         mw.write_uint32(mat.texture_flags)
 
-        # Collision material (2 chars + 2 zeros)
-        col_mat = (mat.collision_material or '').ljust(2)[:2]
-        mw.write(col_mat.encode('latin-1'))
-        mw.write_zeros(2)
+        # Collision material (2 chars + 2 zeros). Missing characters are NUL:
+        # a space-padded code resolves to the default collision material,
+        # which has no surface sounds.
+        mw.write(pteromat_bytes(mat.collision_material or ''))
 
         mw.write_uint32(mat.transparency_type)
 
@@ -407,6 +408,19 @@ class BESWriter:
         mat_builder = ChunkBuilder(ChunkType.PTEROLAYER)
         mw = mat_builder.writer
 
+        # An imported PteroLayer keeps its original chunk: the layer fields are
+        # not verified against real files yet, so they are not rebuilt. Only
+        # the surface (collision material) field at +4 can be changed.
+        if mat.raw_chunk:
+            raw = bytearray(mat.raw_chunk)
+            if len(raw) >= 8:
+                original = bytes(raw[4:8])
+                if original.split(b'\x00')[0].decode('latin-1') != (mat.surface or ''):
+                    raw[4:8] = (mat.surface or '').encode('latin-1')[:4].ljust(4, b'\x00')
+            mw.write(bytes(raw))
+            w.write(mat_builder.build())
+            return
+
         # Flags: bit 0 = two_sided, bit 2 = faceted
         flags = 0
         if mat.two_sided:
@@ -416,8 +430,8 @@ class BESWriter:
         mw.write_uint32(flags)
 
         # Surface (4 chars, zero-padded)
-        surface = (mat.surface or '').ljust(4)[:4]
-        mw.write(surface.encode('latin-1'))
+        surface = (mat.surface or '').encode('latin-1')[:4].ljust(4, b'\x00')
+        mw.write(surface)
 
         # Grass type and grow type (1 byte each + 2 zeros)
         grass = ord(mat.grass_type[0]) if mat.grass_type else 0

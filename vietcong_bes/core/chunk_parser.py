@@ -799,7 +799,25 @@ class ChunkParser:
         Each layer has individual properties for tiling, animation, etc.
 
         Based on IDA analysis of DumpPteroLayer function in BesExport.dlu.
+        The original payload is kept in raw_chunk so export can re-emit it.
         """
+        start = self._reader.position
+        raw_chunk = self._reader.read(size)
+        self._reader.seek(start)
+        try:
+            mat = self._parse_pterolayer_fields(size)
+        except Exception:
+            # Layer layout not verified: keep the chunk and its surface field.
+            mat = BESPteroLayer(
+                name=f"PteroLayer_{self._current_material_index}",
+                index=self._current_material_index,
+                surface=raw_chunk[4:8].split(b'\x00')[0].decode('latin-1'),
+            )
+            self._current_material_index += 1
+        mat.raw_chunk = raw_chunk
+        return mat
+
+    def _parse_pterolayer_fields(self, size: int) -> BESPteroLayer:
         start = self._reader.position
 
         # Material properties header (similar to PteroMat but extended)

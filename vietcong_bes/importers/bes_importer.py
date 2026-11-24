@@ -36,6 +36,26 @@ from ..core.constants import (
 )
 from ..utils.math_utils import bes_to_blender_uv, bes_to_blender_coords
 from ..properties import parse_user_properties, apply_properties_to_object
+from ..core.surface_codes import code_from_field, normalize_code
+
+
+def _show_collision_code(mat, code: str) -> None:
+    """Show an imported collision code in the material's Surface panel.
+
+    The stored custom properties stay the source for roundtrip export; the
+    panel value only overrides them when the user changes it. Codes the
+    panel list does not know are left as they are.
+    """
+    props = getattr(mat, 'bes', None)
+    if props is None or not code:
+        return
+    for candidate in (code, normalize_code(code)):
+        try:
+            props.collision_material = candidate
+            mat['bes_collision_ui_imported'] = props.collision_material
+            return
+        except (TypeError, ValueError):
+            continue
 
 
 def is_collision_object(name: str) -> bool:
@@ -256,6 +276,7 @@ class BESImporter:
             # Store all PteroMat properties for roundtrip export
             mat['bes_collision_material'] = bes_mat.collision_material
             mat['bes_surface'] = bes_mat.surface
+            _show_collision_code(mat, bes_mat.collision_material)
             mat['bes_transparency_type'] = bes_mat.transparency_type
             mat['bes_two_sided'] = bes_mat.two_sided
             mat['bes_faceted'] = bes_mat.faceted
@@ -344,6 +365,9 @@ class BESImporter:
         elif isinstance(bes_mat, BESPteroLayer):
             # Store all PteroLayer properties for roundtrip export
             mat['bes_surface'] = bes_mat.surface
+            if bes_mat.raw_chunk:
+                mat['bes_raw_chunk'] = bes_mat.raw_chunk.hex()
+            _show_collision_code(mat, code_from_field(bes_mat.surface.encode('latin-1')))
             mat['bes_transparency_type'] = bes_mat.transparency_type
             mat['bes_two_sided'] = bes_mat.two_sided
             mat['bes_faceted'] = bes_mat.faceted
@@ -428,6 +452,9 @@ class BESImporter:
             # Store unknown_field as bytes converted to list (Blender can't store raw bytes)
             if bes_mat.unknown_field:
                 mat['bes_unknown_field'] = list(bes_mat.unknown_field)
+                # The field is the start of the 3ds Max material name; DK--,
+                # K--- etc. are the collision (surface sound) materials.
+                _show_collision_code(mat, code_from_field(bes_mat.unknown_field))
 
             # Store all texture information for roundtrip export
             for slot_name, tex in bes_mat.textures.items():

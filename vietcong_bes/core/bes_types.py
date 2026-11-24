@@ -389,6 +389,10 @@ class BESPteroLayer(BESMaterial):
     # 13 texture layers
     layers: List[BESTextureLayer] = field(default_factory=list)
 
+    # Original chunk payload from import; the writer re-emits it (with the
+    # surface field patched) instead of rebuilding unverified layer fields.
+    raw_chunk: bytes = b''
+
     @property
     def is_transparent(self) -> bool:
         """Check if material has transparency."""

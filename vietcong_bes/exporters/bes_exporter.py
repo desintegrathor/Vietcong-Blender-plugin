@@ -35,6 +35,7 @@ from ..core.bes_types import (
     BESTransform,
     BESMaterial,
     BESPteroMat,
+    BESPteroLayer,
     BESTexture,
     BESProperties,
     BESCollision,
@@ -42,6 +43,7 @@ from ..core.bes_types import (
     BESBonePart,
     calculate_name_hash,
 )
+from ..core.surface_codes import field_for_code, is_code_set, normalize_code
 from ..core.constants import (
     BES_MAGIC,
     BES_VERSION_8,
@@ -56,6 +58,26 @@ from ..utils.math_utils import (
     calculate_bounding_sphere_radius,
 )
 from ..properties import read_properties_from_object, serialize_user_properties
+
+
+def _panel_collision_code(mat) -> Optional[str]:
+    """Collision code chosen in the material's Surface panel, or None.
+
+    For an imported material the panel only counts when the user changed it
+    from the imported value; otherwise the stored original bytes are written.
+    For a material made in Blender any code other than '- None -' counts.
+    """
+    props = getattr(mat, 'bes', None)
+    if props is None:
+        return None
+    try:
+        ui = props.collision_material
+    except (AttributeError, TypeError, ValueError):
+        return None
+    imported = mat.get('bes_collision_ui_imported')
+    if imported is not None:
+        return ui if ui != imported else None
+    return ui if is_code_set(ui) else None
 
 
 def export_bes(context, filepath: str, **options) -> set:
@@ -217,14 +239,37 @@ class BESExporter:
         """
         # Check if this was originally a BES material
         mat_type = mat.get('bes_material_type', 'pteromat')
+        ui_code = _panel_collision_code(mat)
+
+        if mat_type == 'pterolayer':
+            surface = mat.get('bes_surface', '')
+            if ui_code is not None:
+                surface = field_for_code(ui_code, surface.encode('latin-1')).split(b'\x00')[0].decode('latin-1')
+            raw_hex = mat.get('bes_raw_chunk', '')
+            return BESPteroLayer(
+                name=mat.name,
+                index=len(self._materials),
+                surface=surface,
+                raw_chunk=bytes.fromhex(raw_hex) if raw_hex else b'',
+                two_sided=mat.get('bes_two_sided', not mat.use_backface_culling),
+                faceted=mat.get('bes_faceted', False),
+                transparency_type=mat.get('bes_transparency_type', TransparencyType.OPAQUE),
+                grow_type=mat.get('bes_grow_type', ''),
+                grass_type=mat.get('bes_grass_type', ''),
+                shader_type=mat.get('bes_shader_type', ''),
+                shader_filename=mat.get('bes_shader_filename', ''),
+            )
 
         if mat_type == 'pteromat':
+            collision = mat.get('bes_collision_material', '')
+            if ui_code is not None:
+                collision = normalize_code(ui_code) if is_code_set(ui_code) else ''
             bes_mat = BESPteroMat(
                 name=mat.name,
                 index=len(self._materials),
                 two_sided=mat.get('bes_two_sided', not mat.use_backface_culling),
                 faceted=mat.get('bes_faceted', False),
-                collision_material=mat.get('bes_collision_material', ''),
+                collision_material=collision,
                 surface=mat.get('bes_surface', ''),
                 transparency_type=mat.get('bes_transparency_type', TransparencyType.OPAQUE),
                 grow_type=mat.get('bes_grow_type', ''),
@@ -317,6 +362,10 @@ class BESExporter:
                 bes_mat.unknown_field = bytes([x & 0xFF for x in unknown_field_list[:4]])
             else:
                 bes_mat.unknown_field = b'\x00\x00\x00\x00'
+            # This field is the face's collision material in the game (DK--,
+            # K---). A code chosen in the Surface panel replaces it.
+            if ui_code is not None:
+                bes_mat.unknown_field = field_for_code(ui_code, bes_mat.unknown_field)
 
             # Restore map_flags from custom property
             bes_mat.map_flags = mat.get('bes_map_flags', 0)
