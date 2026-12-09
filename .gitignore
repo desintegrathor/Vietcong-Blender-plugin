@@ -15,9 +15,7 @@
 # Allow README
 !README.md
 
-# Allow local agent/MCP configuration
-!.mcp.json
-!CLAUDE.md
+# Allow local agent configuration (.mcp.json and CLAUDE.md stay local: machine paths)
 !AGENTS.md
 !instructions.md
 
