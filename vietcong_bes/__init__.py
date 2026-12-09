@@ -21,8 +21,8 @@ bl_info = {
     "location": "File > Import/Export > Vietcong BES (.bes)",
     "description": "Import and Export Vietcong BES model files",
     "warning": "",
-    "doc_url": "https://github.com/OpenVietcong/Blender_vietcong",
-    "tracker_url": "https://github.com/OpenVietcong/Blender_vietcong/issues",
+    "doc_url": "https://github.com/desintegrathor/Vietcong-Blender-plugin",
+    "tracker_url": "https://github.com/desintegrathor/Vietcong-Blender-plugin/issues",
     "category": "Import-Export",
 }
 
