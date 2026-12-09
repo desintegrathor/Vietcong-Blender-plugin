@@ -73,7 +73,18 @@ class BinaryReader:
         self._file.seek(offset, whence)
 
     def skip(self, count: int):
-        """Skip bytes."""
+        """Skip bytes forward.
+
+        Raises:
+            ValueError: If count is negative or would move past end of file
+        """
+        if count < 0:
+            raise ValueError(
+                f"Cannot skip a negative byte count ({count}) at offset {self.position}")
+        if count > self.remaining:
+            raise ValueError(
+                f"Cannot skip {count} bytes at offset {self.position}: "
+                f"only {self.remaining} bytes left")
         self._file.seek(count, 1)
 
     def read(self, count: int) -> bytes:
@@ -196,8 +207,23 @@ class BinaryReader:
         Returns:
             Tuple of (chunk_type, data_size)
         """
+        start = self.position
+        if self.remaining < 8:
+            raise ValueError(
+                f"Truncated BES chunk header at offset {start}: "
+                f"only {self.remaining} bytes left")
         chunk_type = self.read_uint32()
         total_size = self.read_uint32()
+        # A size below 8 would leave the reader on (or before) this header and
+        # the chunk loops would never advance; a size past EOF is truncated data.
+        if total_size < 8:
+            raise ValueError(
+                f"Invalid BES chunk 0x{chunk_type:X} at offset {start}: "
+                f"size {total_size} is smaller than the 8-byte header")
+        if start + total_size > self._size:
+            raise ValueError(
+                f"Invalid BES chunk 0x{chunk_type:X} at offset {start}: "
+                f"size {total_size} runs past end of file ({self._size} bytes)")
         # Size in file includes the 8-byte header, return just the data size
         data_size = total_size - 8
         return chunk_type, data_size

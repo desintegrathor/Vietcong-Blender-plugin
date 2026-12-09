@@ -25,6 +25,7 @@ from .constants import (
     STANDARD_UV_ORDER,
     PTEROMAT_UV_ORDER,
     NodeType,
+    PREVIEW_SIZE,
 )
 from .bes_types import (
     BESFile,
@@ -38,6 +39,7 @@ from .bes_types import (
     BESWobble,
     BESProperties,
     BESInfo,
+    BESPreview,
     BESMaterial,
     BESStandardMaterial,
     BESPteroMat,
@@ -114,6 +116,8 @@ class ChunkParser:
 
     def parse(self):
         """Parse all chunks in the file."""
+        self._skip_unexpected_preview()
+
         while self._reader.remaining > 0:
             chunk_start = self._reader.position
             chunk_type, chunk_size = self._reader.read_chunk_header()
@@ -135,6 +139,40 @@ class ChunkParser:
             else:
                 # Skip unknown top-level chunk
                 self._reader.skip(chunk_size)
+
+    def _skip_unexpected_preview(self):
+        """Consume a preview image the header said would not be there.
+
+        BESReader skips the 64x64 preview for versions 0004/0005, but some
+        0005 files (e.g. tests/HANDS_US.BES) still carry one. Without this the
+        parser reads the preview's zero bytes as a chunk header of size 0.
+        Only acts when the bytes here are no valid top-level chunk while a
+        valid one starts right after a preview-sized block.
+        """
+        reader = self._reader
+        if self._bes_file.preview is not None or reader.remaining < PREVIEW_SIZE + 8:
+            return
+        start = reader.position
+        if self._looks_like_top_chunk(start):
+            return
+        if not self._looks_like_top_chunk(start + PREVIEW_SIZE):
+            return
+        self._bes_file.preview = BESPreview(pixels=reader.read(PREVIEW_SIZE))
+
+    def _looks_like_top_chunk(self, offset: int) -> bool:
+        """True if a plausible top-level chunk header sits at offset."""
+        reader = self._reader
+        saved = reader.position
+        try:
+            if offset + 8 > reader.size:
+                return False
+            reader.seek(offset)
+            chunk_type = reader.read_uint32()
+            total_size = reader.read_uint32()
+        finally:
+            reader.seek(saved)
+        top_level = (ChunkType.OBJECT, ChunkType.MATERIAL_LIST, ChunkType.INFO, ChunkType.ISKE)
+        return chunk_type in top_level and 8 <= total_size <= reader.size - offset
 
     def _parse_info(self, size: int):
         """Parse info block (chunk 0x70)."""
