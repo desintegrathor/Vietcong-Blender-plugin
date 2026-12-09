@@ -11,7 +11,7 @@ Provides comprehensive material and object property editing.
 import bpy
 from bpy.props import (
     StringProperty, BoolProperty, IntProperty, FloatProperty,
-    FloatVectorProperty, EnumProperty, PointerProperty
+    FloatVectorProperty, IntVectorProperty, EnumProperty, PointerProperty
 )
 
 from ..core.constants import TRANSPARENCY_UI_VALUES
@@ -236,8 +236,8 @@ class BESMaterialProperties(bpy.types.PropertyGroup):
 
     lightmap_engine_lights: BoolProperty(
         name="Apply Engine Lights",
-        description="Write the slot 'LightMap Engine Lights', which the game draws multiplied with its own "
-                    "vertex light. Off writes plain 'LightMap', which the game reads but does not draw",
+        description="Write the slot 'LightMap Engine Lights' (MLM, shader +32), which the game draws "
+                    "multiplied with its own vertex light. Off writes plain 'LightMap' (shader +1)",
         **_material_prop('bes_lightmap_engine_lights', True),
     )
 
@@ -245,6 +245,91 @@ class BESMaterialProperties(bpy.types.PropertyGroup):
         name="LightMap UV",
         description="UV map the lightmap is laid out in (the textures keep the main one)",
         **_material_prop('bes_lightmap_uv', 'LightMap'),
+    )
+
+    lightmap_no_mipmap: BoolProperty(
+        name="No Mipmaps",
+        description="Coordinate bit 0x10: the game loads the lightmap without mipmaps",
+        **_material_prop('bes_lightmap_no_mipmap', False),
+    )
+
+    # Extra PteroMat texture layers (the exporter's _add_layers). Only the
+    # combinations the game has a shader for are drawn: see the Texture
+    # Layers panel and the validation.
+    diffuse_no_mipmap: BoolProperty(
+        name="Diffuse No Mipmaps",
+        description="Coordinate bit 0x10 for a diffuse texture taken from the nodes: no mipmaps",
+        **_material_prop('bes_diffuse_no_mipmap', False),
+    )
+
+    multi: StringProperty(
+        name="Multitexture",
+        description="Diffuse #2 (dif2, shader +2): texture multiplied over the diffuse, usually one large "
+                    "picture over the whole area. Empty: none set in Blender",
+        **_material_prop('bes_multi', ''),
+    )
+
+    multi_uv: StringProperty(
+        name="Multitexture UV",
+        description="UV map of the Multitexture",
+        **_material_prop('bes_multi_uv', 'Multi'),
+    )
+
+    multi_no_mipmap: BoolProperty(
+        name="No Mipmaps",
+        description="Coordinate bit 0x10: load the Multitexture without mipmaps",
+        **_material_prop('bes_multi_no_mipmap', False),
+    )
+
+    overlay: StringProperty(
+        name="Overlay",
+        description="Overlay (shader +16): texture with alpha laid over the others. Empty: none set in Blender",
+        **_material_prop('bes_overlay', ''),
+    )
+
+    overlay_uv: StringProperty(
+        name="Overlay UV",
+        description="UV map of the Overlay",
+        **_material_prop('bes_overlay_uv', 'Overlay'),
+    )
+
+    overlay_multi: BoolProperty(
+        name="Overlay Multitexture",
+        description="Write the Overlay as overlay multitexture (flag 0x800000, shader +64 instead of +16; "
+                    "needs the Multitexture: shaders 66 and 67)",
+        **_material_prop('bes_overlay_multi', False),
+    )
+
+    overlay_no_mipmap: BoolProperty(
+        name="No Mipmaps",
+        description="Coordinate bit 0x10: load the Overlay without mipmaps",
+        **_material_prop('bes_overlay_no_mipmap', False),
+    )
+
+    env1: StringProperty(
+        name="Environment #1",
+        description="Environment #1 (shader +4): reflection map, alone or with a LightMap. Empty: none set "
+                    "in Blender",
+        **_material_prop('bes_env1', ''),
+    )
+
+    env1_no_mipmap: BoolProperty(
+        name="No Mipmaps",
+        description="Coordinate bit 0x10: load Environment #1 without mipmaps",
+        **_material_prop('bes_env1_no_mipmap', False),
+    )
+
+    env2: StringProperty(
+        name="Environment #2",
+        description="Environment #2 (shader 8): reflection map, only with the diffuse alone. Empty: none set "
+                    "in Blender",
+        **_material_prop('bes_env2', ''),
+    )
+
+    env2_no_mipmap: BoolProperty(
+        name="No Mipmaps",
+        description="Coordinate bit 0x10: load Environment #2 without mipmaps",
+        **_material_prop('bes_env2_no_mipmap', False),
     )
 
 
@@ -361,9 +446,9 @@ class BESObjectProperties(bpy.types.PropertyGroup):
             ('3', 'Bounding Box', 'Use bounding box'),
             ('4', 'Render Faces', 'Use render mesh faces'),
             ('5', 'Bounding Sphere', 'Use bounding sphere'),
-            ('6', 'Crazy Bounding Sphere', 'Extended bounding sphere'),
+            ('6', 'Crazy Bounding Sphere', 'Extended bounding sphere (Phy_colshp=4; the game sets shape flag 4)'),
             ('7', 'Point', 'Single point collision'),
-            ('8', 'Crazy Point', 'Extended point collision'),
+            ('8', 'Crazy Point', 'Extended point collision (Phy_colshp=6; the game sets shape flag 4)'),
         ],
         default='1'
     )
@@ -556,7 +641,8 @@ class BESObjectProperties(bpy.types.PropertyGroup):
 
     portal_angle: FloatProperty(
         name="Marginal Angle",
-        description="Marginal angle for portal visibility",
+        description="Not written: the game reads Portal as 3 distances and a colour (fffiii); kept from "
+                    "older 7-value data",
         min=0.0, max=90.0,
         default=45.0,
         subtype='ANGLE'
@@ -569,6 +655,127 @@ class BESObjectProperties(bpy.types.PropertyGroup):
         size=3,
         min=0.0, max=1.0,
         default=(0.0, 1.0, 0.0)
+    )
+
+    # Physics status / inertia (logs.dll FUN_10005f70)
+    phy_status: EnumProperty(
+        name="Physics Status",
+        description="Phy_status: the game only reads 1, 2 and 3 (physics flags 0x2, 0x1, 0x1|0x10)",
+        items=[
+            ('0', 'Not Set', 'No Phy_status line'),
+            ('1', '1', 'Phy_status=1 (physics flag 0x2)'),
+            ('2', '2', 'Phy_status=2 (physics flag 0x1)'),
+            ('3', '3', 'Phy_status=3 (physics flags 0x1 and 0x10)'),
+        ],
+        default='0'
+    )
+
+    phy_moment: FloatProperty(
+        name="Moment",
+        description="Phy_moment: moment of inertia (0 = not written)",
+        min=0.0,
+        default=0.0
+    )
+
+    phy_density: FloatProperty(
+        name="Density",
+        description="Phy_density (0 = not written)",
+        min=0.0,
+        default=0.0
+    )
+
+    # LOD fade / clip distance
+    dol: FloatProperty(
+        name="Dol",
+        description="Dol: distance of the LOD fade (the game squares it; 0 = not written)",
+        min=0.0,
+        default=0.0,
+        unit='LENGTH'
+    )
+
+    dol_no_alpha: BoolProperty(
+        name="Dol No Alpha",
+        description="DolNoAlpha=1: no alpha fade at the Dol distance",
+        default=False
+    )
+
+    clip_dist: FloatProperty(
+        name="Clip Distance",
+        description="ClipDist: distance beyond which the object is not drawn (0 = not written)",
+        min=0.0,
+        default=0.0,
+        unit='LENGTH'
+    )
+
+    # Texture animation (logs.dll FUN_10006c50; texture layer 0-2)
+    tex_move: BoolProperty(
+        name="Texture Move",
+        description="TexMove=layer,du,dv: scroll a texture layer's UVs",
+        default=False
+    )
+
+    tex_move_layer: EnumProperty(
+        name="Layer",
+        description="Texture layer the TexMove applies to",
+        items=[('0', '0', 'First texture layer'), ('1', '1', 'Second texture layer'),
+               ('2', '2', 'Third texture layer')],
+        default='0'
+    )
+
+    tex_move_speed: FloatVectorProperty(
+        name="Speed (du, dv)",
+        description="UV change per second",
+        size=2,
+        default=(0.0, 0.0)
+    )
+
+    tex_ping: BoolProperty(
+        name="Texture Ping-Pong",
+        description="TexPing=layer,uSpd,uMin,uMax,uLoop,vSpd,vMin,vMax,vLoop: move a texture layer's UVs "
+                    "back and forth",
+        default=False
+    )
+
+    tex_ping_layer: EnumProperty(
+        name="Layer",
+        description="Texture layer the TexPing applies to",
+        items=[('0', '0', 'First texture layer'), ('1', '1', 'Second texture layer'),
+               ('2', '2', 'Third texture layer')],
+        default='0'
+    )
+
+    tex_ping_u: FloatVectorProperty(
+        name="U (speed, min, max)",
+        size=3,
+        default=(0.0, 0.0, 0.0)
+    )
+
+    tex_ping_u_loop: IntProperty(
+        name="U Loop",
+        default=0
+    )
+
+    tex_ping_v: FloatVectorProperty(
+        name="V (speed, min, max)",
+        size=3,
+        default=(0.0, 0.0, 0.0)
+    )
+
+    tex_ping_v_loop: IntProperty(
+        name="V Loop",
+        default=0
+    )
+
+    bar_anim: BoolProperty(
+        name="BarAnim",
+        description="BarAnim=int,int",
+        default=False
+    )
+
+    bar_anim_values: IntVectorProperty(
+        name="BarAnim Values",
+        size=2,
+        default=(0, 0)
     )
 
 
@@ -759,6 +966,59 @@ class BES_PT_material_lightmap(bpy.types.Panel):
         col.active = bool(bes.lightmap)
         col.prop(bes, "lightmap_uv")
         col.prop(bes, "lightmap_engine_lights")
+        col.prop(bes, "lightmap_no_mipmap")
+
+
+class BES_PT_material_layers(bpy.types.Panel):
+    """PteroMat texture layers (Multitexture, Overlay, environment maps)"""
+    bl_label = "Texture Layers"
+    bl_idname = "BES_PT_material_layers"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "material"
+    bl_parent_id = "BES_PT_material_main"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and hasattr(mat, 'bes') and mat.bes.material_type == 'pteromat'
+
+    def draw(self, context):
+        layout = self.layout
+        mat = context.material
+        bes = mat.bes
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        shader = _material_shader_id(mat)
+        if shader is not None:
+            from ..core.shader_ids import describe_shader, is_shipped
+            ok = is_shipped(shader)
+            layout.label(text=f"Shader {describe_shader(shader)}" + ("" if ok else ": no game shader"),
+                         icon='CHECKMARK' if ok else 'ERROR')
+
+        layout.prop(bes, "diffuse_no_mipmap")
+        for key, uv, extra in (("multi", "multi_uv", None), ("overlay", "overlay_uv", "overlay_multi"),
+                               ("env1", None, None), ("env2", None, None)):
+            box = layout.box()
+            box.prop(bes, key)
+            col = box.column()
+            col.active = bool(getattr(bes, key))
+            if uv:
+                col.prop(bes, uv)
+            if extra:
+                col.prop(bes, extra)
+            col.prop(bes, key + "_no_mipmap")
+
+
+def _material_shader_id(mat):
+    """Shader ID the exporter would write for a material, or None."""
+    try:
+        from ..utils.validation import material_shader_id
+        return material_shader_id(mat)
+    except Exception:
+        return None
 
 
 def _imported_lightmap(mat) -> str:
@@ -935,7 +1195,10 @@ class BES_PT_object_physics(bpy.types.Panel):
 
         # Dynamic physics
         layout.label(text="Dynamic Physics:", icon='RIGID_BODY')
+        layout.prop(bes, "phy_status")
         layout.prop(bes, "phy_weight")
+        layout.prop(bes, "phy_moment")
+        layout.prop(bes, "phy_density")
         layout.prop(bes, "phy_collide")
         layout.prop(bes, "phy_acceptforce")
         layout.prop(bes, "phy_trash")
@@ -1041,7 +1304,6 @@ class BES_PT_object_sector(bpy.types.Panel):
             layout.prop(bes, "portal_max_dist")
             layout.prop(bes, "portal_half_dist")
             layout.prop(bes, "portal_fade_dist")
-            layout.prop(bes, "portal_angle")
             layout.prop(bes, "portal_color")
 
 
@@ -1076,6 +1338,73 @@ class BES_PT_object_lod(bpy.types.Panel):
         # Show alpha mult only when last_lod_alpha is enabled
         if bes.last_lod_alpha:
             layout.prop(bes, "alpha_mult")
+
+
+class BES_PT_object_distances(bpy.types.Panel):
+    """BES fade and clip distances (Dol, DolNoAlpha, ClipDist)"""
+    bl_label = "Fade & Clip Distance"
+    bl_idname = "BES_PT_object_distances"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "object"
+    bl_parent_id = "BES_PT_object_main"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and hasattr(context.object, 'bes')
+
+    def draw(self, context):
+        layout = self.layout
+        bes = context.object.bes
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(bes, "dol")
+        layout.prop(bes, "dol_no_alpha")
+        layout.prop(bes, "clip_dist")
+
+
+class BES_PT_object_texanim(bpy.types.Panel):
+    """BES texture animation (TexMove, TexPing, BarAnim)"""
+    bl_label = "Texture Animation"
+    bl_idname = "BES_PT_object_texanim"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "object"
+    bl_parent_id = "BES_PT_object_main"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and hasattr(context.object, 'bes')
+
+    def draw(self, context):
+        layout = self.layout
+        bes = context.object.bes
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        layout.prop(bes, "tex_move")
+        col = layout.column()
+        col.active = bes.tex_move
+        col.prop(bes, "tex_move_layer")
+        col.prop(bes, "tex_move_speed")
+
+        layout.separator()
+        layout.prop(bes, "tex_ping")
+        col = layout.column()
+        col.active = bes.tex_ping
+        col.prop(bes, "tex_ping_layer")
+        col.prop(bes, "tex_ping_u")
+        col.prop(bes, "tex_ping_u_loop")
+        col.prop(bes, "tex_ping_v")
+        col.prop(bes, "tex_ping_v_loop")
+
+        layout.separator()
+        layout.prop(bes, "bar_anim")
+        col = layout.column()
+        col.active = bes.bar_anim
+        col.prop(bes, "bar_anim_values")
 
 
 class BES_PT_object_ladder(bpy.types.Panel):
@@ -1467,6 +1796,7 @@ classes = [
     BES_PT_material_colors,
     BES_PT_material_vegetation,
     BES_PT_material_lightmap,
+    BES_PT_material_layers,
 
     # Object Panels
     BES_PT_object_main,
@@ -1478,6 +1808,8 @@ classes = [
     BES_PT_object_glass,
     BES_PT_object_sector,
     BES_PT_object_lod,
+    BES_PT_object_distances,
+    BES_PT_object_texanim,
     BES_PT_object_ladder,
 
     # 3D View Panels

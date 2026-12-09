@@ -22,7 +22,8 @@ from .constants import (
     StdMatTexFlag,
     PteroMatTexFlag,
     TransparencyType,
-    STANDARD_UV_ORDER,
+    STDMAT_RECORD_ORDER,
+    STDMAT_SLOT_NAMES,
     PTEROMAT_UV_ORDER,
     NodeType,
     PREVIEW_SIZE,
@@ -462,6 +463,7 @@ class ChunkParser:
         end = start + size
 
         mesh_count = self._reader.read_uint32()
+        node.has_model = True
 
         while self._reader.position < end:
             chunk_type, chunk_size = self._reader.read_chunk_header()
@@ -470,6 +472,11 @@ class ChunkParser:
             if chunk_type == ChunkType.MESH:
                 mesh = self._parse_mesh(chunk_size)
                 node.meshes.append(mesh)
+            elif chunk_type == ChunkType.MESH_INSTANCE:
+                if chunk_size >= 4:
+                    node.instance_id = self._reader.read_uint32()
+            elif chunk_type == ChunkType.NODE_KEYFRAMES:
+                node.keyframes_raw = self._reader.read(chunk_size)
             elif chunk_type == ChunkType.PROPERTIES:
                 if node.properties is None:
                     node.properties = self._parse_properties(chunk_size)
@@ -688,23 +695,26 @@ class ChunkParser:
             self._reader.seek(chunk_data_start + chunk_size)
 
     def _parse_standard_material(self, size: int) -> BESStandardMaterial:
-        """Parse standard material (chunk 0x1001)."""
-        start = self._reader.position
+        """Parse standard material (chunk 0x1001).
 
-        material_id = self._reader.read_float()
-        unknown_field = self._reader.read(4)  # 4 bytes - may be surface code like "g_de"
+        Layout per logs.dll FUN_10008dc0: flags (bit 0 = two-sided), the
+        4-byte name field (collision code / '#N' alpha tag), map flags, then
+        one record (name length, coordinate word, name) per map bit in
+        STDMAT_RECORD_ORDER.
+        """
+        flags = self._reader.read_uint32()
+        unknown_field = self._reader.read(4)  # name field, e.g. "DK--", "#1sk"
         map_flags = self._reader.read_uint32()
 
         mat = BESStandardMaterial(
             name=f"Material_{self._current_material_index}",
             index=self._current_material_index,
-            material_id=material_id,
+            flags=flags,
             unknown_field=unknown_field,
             map_flags=map_flags,
         )
 
-        # Parse texture maps (ordered by flag value)
-        for flag in [0x001, 0x002, 0x004, 0x008, 0x010, 0x020, 0x040, 0x080, 0x200, 0x400, 0x800]:
+        for flag in STDMAT_RECORD_ORDER:
             if map_flags & flag:
                 name_len = self._reader.read_uint32()
                 coord_flags = self._reader.read_uint32()
@@ -718,22 +728,7 @@ class ChunkParser:
                     v_mirror=bool(coord_flags & 0x08),
                     flags=coord_flags,
                 )
-
-                # Map flag to slot name (verified from IDA analysis)
-                slot_names = {
-                    0x001: 'diffuse',       # Slot 1
-                    0x002: 'opacity',       # Slot 11
-                    0x004: 'bump',          # Slot 8
-                    0x008: 'ambient',       # Slot 0
-                    0x010: 'specular',      # Slot 2
-                    0x020: 'specular_level',# Slot 3
-                    0x040: 'glossiness',    # Slot 4
-                    0x080: 'self_illum',    # Slot 5
-                    0x200: 'displacement',  # Slot 7
-                    0x400: 'filter',        # Slot 9
-                    0x800: 'reflection',    # Slot 10
-                }
-                mat.textures[slot_names.get(flag, f'map_{flag}')] = tex
+                mat.textures[STDMAT_SLOT_NAMES[flag]] = tex
 
         self._current_material_index += 1
         return mat

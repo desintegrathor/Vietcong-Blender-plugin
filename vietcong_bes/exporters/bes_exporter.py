@@ -46,7 +46,7 @@ from ..core.bes_types import (
 )
 from ..core.surface_codes import NO_CODE, field_for_code, is_code_set, normalize_code
 from ..core.uv_sets import (
-    MAIN_UV, MULTI_UV, OVERLAY_UV, LIGHTMAP_UV, pteromat_uv_names,
+    MAIN_UV, MULTI_UV, OVERLAY_UV, LIGHTMAP_UV, ENVIRONMENT_UV, pteromat_uv_names,
 )
 from ..core.constants import (
     BES_MAGIC,
@@ -57,6 +57,10 @@ from ..core.constants import (
     NO_MATERIAL,
     COLLISION_PREFIXES,
     SPECIAL_PREFIXES,
+    PREFIX_FOR_TYPE,
+    STDMAT_SLOT_NAMES,
+    STDMAT_LEGACY_SLOT_NAMES,
+    STDMAT_TWO_SIDED,
 )
 from ..utils.math_utils import (
     blender_to_bes_uv,
@@ -436,10 +440,12 @@ class BESExporter:
                 # Fallback: find diffuse texture from shader nodes
                 diffuse_tex = self._find_diffuse_texture(mat)
                 if diffuse_tex:
+                    no_mipmap = bool(mat.get('bes_diffuse_no_mipmap', False))
                     bes_mat.textures['diffuse_1'] = BESTexture(
                         filename=diffuse_tex,
                         u_tile=True,
                         v_tile=True,
+                        flags=self._coord_word('diffuse_1', 3, True) if no_mipmap else 0,
                     )
                     bes_mat.texture_flags |= 0x010000  # DIFFUSE_1 flag
 
@@ -462,8 +468,18 @@ class BESExporter:
                 index=len(self._materials),
             )
 
-            # Restore material_id from custom property
-            bes_mat.material_id = mat.get('bes_material_id', 0.0)
+            # Flags dword (bit 0 = two-sided). Materials imported by older
+            # versions stored it read as a float ('bes_material_id').
+            if 'bes_std_flags' in mat:
+                std_flags = int(mat['bes_std_flags']) & 0xFFFFFFFF
+            else:
+                std_flags = struct.unpack('<I', struct.pack('<f', float(mat.get('bes_material_id', 0.0))))[0]
+            known_render = ('bes_two_sided' in mat or mat.get('bes_render_ui_imported') is not None
+                            or ('bes_std_flags' not in mat and 'bes_material_id' not in mat))
+            if known_render:
+                bes_mat.flags = (std_flags & ~STDMAT_TWO_SIDED) | (STDMAT_TWO_SIDED if two_sided else 0)
+            else:
+                bes_mat.flags = std_flags  # imported by an older version: keep the file's bit
 
             # Restore unknown_field from custom property (stored as list of ints)
             # Note: Blender's IDProperty stores Python lists as int32 arrays,
@@ -478,76 +494,161 @@ class BESExporter:
             # K---). A code chosen in the Surface panel replaces it.
             if ui_code is not None:
                 bes_mat.unknown_field = field_for_code(ui_code, bes_mat.unknown_field)
+            # The game reads '#N' at the start of the field as the alpha mode
+            # (same as a PteroMat's transparency); a transparency set in the
+            # Rendering panel rewrites those two bytes (and so wins over the
+            # collision code there)
+            stdmat_current = 'bes_stdmat_layout' in mat or 'bes_map_flags' not in mat
+            if stdmat_current and transparency != bes_mat.transparency_type:
+                tag = int(transparency).to_bytes(4, 'little')[:2]
+                if tag[0:1] != b'#':
+                    tag = NO_CODE.encode('latin-1')[:2].ljust(2, b' ')
+                bes_mat.unknown_field = tag + bytes(bes_mat.unknown_field[2:4]).ljust(2, b'\x00')
 
             # Restore map_flags from custom property
             bes_mat.map_flags = mat.get('bes_map_flags', 0)
 
-            # Restore textures from stored custom properties
-            # Check for each possible texture slot
-            texture_slots = ['diffuse', 'opacity', 'bump', 'ambient', 'specular',
-                            'specular_level', 'glossiness', 'self_illum',
-                            'displacement', 'filter', 'reflection']
-
-            for slot in texture_slots:
-                filename = mat.get(f'bes_tex_{slot}_filename')
+            # Restore textures from stored custom properties. Materials
+            # imported before 'bes_stdmat_layout' 2 used the 3ds Max slot
+            # names for bits 0x002/0x200/0x400/0x800.
+            legacy = int(mat.get('bes_stdmat_layout', 1)) < 2
+            for flag, slot in STDMAT_SLOT_NAMES.items():
+                stored = slot
+                if legacy:
+                    stored = next((old for old, new in STDMAT_LEGACY_SLOT_NAMES.items() if new == slot), slot)
+                    if slot == 'opacity':
+                        stored = None  # 0x100 was not read by older versions
+                if stored is None:
+                    continue
+                filename = mat.get(f'bes_tex_{stored}_filename')
                 if filename:
+                    no_mipmap = mat.get(f'bes_tex_{stored}_no_mipmap')
+                    flags = int(mat.get(f'bes_tex_{stored}_flags', 0))
+                    if no_mipmap is not None:
+                        flags = (flags & ~0x10) | (0x10 if no_mipmap else 0)
+                    slot_key = stored
                     bes_mat.textures[slot] = BESTexture(
                         filename=filename,
-                        flags=mat.get(f'bes_tex_{slot}_flags', 0),
-                        u_tile=mat.get(f'bes_tex_{slot}_u_tile', True),
-                        v_tile=mat.get(f'bes_tex_{slot}_v_tile', True),
-                        u_mirror=mat.get(f'bes_tex_{slot}_u_mirror', False),
-                        v_mirror=mat.get(f'bes_tex_{slot}_v_mirror', False),
+                        flags=flags,
+                        u_tile=mat.get(f'bes_tex_{slot_key}_u_tile', True),
+                        v_tile=mat.get(f'bes_tex_{slot_key}_v_tile', True),
+                        u_mirror=mat.get(f'bes_tex_{slot_key}_u_mirror', False),
+                        v_mirror=mat.get(f'bes_tex_{slot_key}_v_mirror', False),
                     )
 
+            # Layers named after their slot in the node tree, for materials
+            # made in Blender ('structure', 'overlay', 'environment_1', ...)
+            if 'bes_map_flags' not in mat:
+                for slot in ('structure', 'overlay', 'environment_1', 'environment_2'):
+                    file = self._node_texture(mat, slot)
+                    if file and slot not in bes_mat.textures:
+                        bes_mat.textures[slot] = BESTexture(filename=file, u_tile=True, v_tile=True, flags=0x03)
+
             # If no stored textures, try to find from nodes (for newly created materials)
-            if not bes_mat.textures and mat.use_nodes:
-                diffuse_tex = self._find_diffuse_texture(mat)
+            if 'diffuse' not in bes_mat.textures and 'bes_map_flags' not in mat and mat.use_nodes:
+                diffuse_tex = self._node_texture(mat, 'diffuse') or self._find_diffuse_texture(mat)
                 if diffuse_tex:
+                    no_mipmap = bool(mat.get('bes_diffuse_no_mipmap', False))
                     bes_mat.textures['diffuse'] = BESTexture(
                         filename=diffuse_tex,
                         u_tile=True,
                         v_tile=True,
+                        flags=0x13 if no_mipmap else 0x03,
                     )
-                    # Only add DIFFUSE flag if not already set
-                    if not (bes_mat.map_flags & 0x001):
-                        bes_mat.map_flags |= 0x001
+            # The writer derives the map flags from the textures present
+            for flag, slot in STDMAT_SLOT_NAMES.items():
+                if slot in bes_mat.textures:
+                    bes_mat.map_flags |= flag
 
             return bes_mat
 
     # PteroMat texture flags of the two LightMap slots
     _LIGHTMAP_FLAGS = {'lightmap': 0x080000, 'lightmap_engine': 0x400000}
 
-    # A PteroMat's Multitexture and Overlay: (custom property, texture flag, default UV map)
+    # A PteroMat's Multitexture, Overlay and environment maps: (custom
+    # property, texture flag, default UV map). The record's coordinate word
+    # carries the layer in its upper half (the flag >> 16 in bits 16-23).
     _LAYER_SLOTS = {'diffuse_2': ('bes_multi', 0x020000, MULTI_UV),
-                    'diffuse_3': ('bes_overlay', 0x040000, OVERLAY_UV)}
+                    'diffuse_3': ('bes_overlay', 0x040000, OVERLAY_UV),
+                    'environment_1': ('bes_env1', 0x100000, ENVIRONMENT_UV),
+                    'environment_2': ('bes_env2', 0x200000, None)}
+    _OVERLAY_MULTI_FLAG = 0x800000
+    # Coordinate word layer of each PteroMat slot (bits 16-23)
+    _SLOT_LAYER = {'diffuse_1': 0x01, 'diffuse_2': 0x02, 'diffuse_3': 0x04, 'lightmap': 0x08,
+                   'environment_1': 0x10, 'environment_2': 0x20, 'lightmap_engine': 0x40,
+                   'overlay_multi': 0x80}
     # The order the original exporter lists a PteroMat's textures in: their flag bits
     _TEXTURE_ORDER = ('diffuse_1', 'diffuse_2', 'diffuse_3', 'lightmap', 'environment_1', 'environment_2',
                       'lightmap_engine', 'overlay_multi')
 
-    def _add_layers(self, mat: bpy.types.Material, bes_mat: BESPteroMat) -> bool:
-        """The material's Multitexture and Overlay from custom properties.
+    # Image Texture nodes of the extra layers (not the diffuse texture)
+    _LAYER_NODE_NAMES = frozenset({'diffuse_2', 'diffuse_3', 'overlay_multi', 'environment_1', 'environment_2',
+                                   'lightmap', 'lightmap_engine', 'structure', 'overlay', 'Opacity'})
 
-        'bes_multi' / 'bes_overlay': texture file; 'bes_multi_uv' /
-        'bes_overlay_uv': UV map it uses ('Multi' / 'Overlay' if not given);
-        'bes_multi_tile' / 'bes_overlay_tile': bit 0 tiles along u, bit 1
-        along v (3 if not given). In the game, Diffuse #2 (Multitexture) is
-        typically one large picture over the whole area and Diffuse #3
-        (Overlay) a picture with alpha laid over it. Each has its own UV set
-        in the vertex (PTEROMAT_UV_ORDER). Returns True if anything was set.
+    def _coord_word(self, slot: str, tile: int, no_mipmap: bool) -> int:
+        """Coordinate word of a texture record: layer << 16, wrap u/v (bits
+        0/1), no mipmaps (0x10)."""
+        return (self._SLOT_LAYER.get(slot, 0) << 16) | (tile & 0x03) | (0x10 if no_mipmap else 0)
+
+    def _node_texture(self, mat: bpy.types.Material, slot: str) -> str:
+        """File of an Image Texture node named or labelled after a slot
+        ('diffuse_2', 'environment_1', ...), for materials made in Blender."""
+        if not mat.use_nodes or not mat.node_tree:
+            return ''
+        for node in mat.node_tree.nodes:
+            if node.type == 'TEX_IMAGE' and node.image and slot in (node.name, node.label):
+                return os.path.basename(node.image.filepath) if node.image.filepath else node.image.name
+        return ''
+
+    def _add_layers(self, mat: bpy.types.Material, bes_mat: BESPteroMat) -> bool:
+        """The material's Multitexture, Overlay and environment maps from
+        custom properties (the Texture Layers panel).
+
+        'bes_multi' / 'bes_overlay' / 'bes_env1' / 'bes_env2': texture file
+        ('' = none); for a material made in Blender an Image Texture node
+        named after the slot ('diffuse_2', 'diffuse_3', 'environment_1',
+        'environment_2') works too. '<key>_uv': UV map it uses ('Multi' /
+        'Overlay' / 'Environment' if not given); '<key>_tile': bit 0 wraps
+        along u, bit 1 along v (3 if not given); '<key>_no_mipmap': load
+        without mipmaps. 'bes_overlay_multi' writes the Overlay as overlay
+        multitexture (flag 0x800000, shader 66/67, needs the Multitexture).
+
+        In the game, Diffuse #2 (Multitexture) is typically one large picture
+        over the whole area and Diffuse #3 (Overlay) a picture with alpha laid
+        over it; the environment maps are reflections (camera-space texgen).
+        Only the combinations in core.shader_ids.SHIPPED_SHADER_IDS are drawn
+        (the validation reports others). Returns True if anything was set.
         """
         changed = False
+        new_material = 'bes_texture_names' not in mat
+        overlay_multi = bool(mat.get('bes_overlay_multi', False))
         for slot, (key, flag, _uv_default) in self._LAYER_SLOTS.items():
             file = mat.get(key, '')
+            if not file and new_material:
+                file = self._node_texture(mat, slot)
+                if slot == 'diffuse_3' and not file:
+                    file = self._node_texture(mat, 'overlay_multi')
             if not file:
                 continue
-            old = bes_mat.textures.get(slot)
+            target, target_flag = slot, flag
+            if slot == 'diffuse_3' and overlay_multi:
+                target, target_flag = 'overlay_multi', self._OVERLAY_MULTI_FLAG
             tile = int(mat.get(key + '_tile', 3))
-            if old is not None and old.filename == file and (bes_mat.texture_flags & flag):
-                if old.flags == 0 or (old.flags & 0x03) == (tile & 0x03):
+            no_mipmap = bool(mat.get(key + '_no_mipmap', False))
+            old = bes_mat.textures.get(target)
+            if old is not None and old.filename == file and (bes_mat.texture_flags & target_flag):
+                if old.flags == 0 or ((old.flags & 0x03) == (tile & 0x03)
+                                      and bool(old.flags & 0x10) == no_mipmap):
                     continue  # unchanged imported texture: keep its coord word
-            bes_mat.textures[slot] = BESTexture(filename=file, u_tile=bool(tile & 1), v_tile=bool(tile & 2))
-            bes_mat.texture_flags |= flag
+            if slot == 'diffuse_3':
+                # Overlay and overlay multitexture exclude each other
+                other, other_flag = (('diffuse_3', flag) if overlay_multi
+                                     else ('overlay_multi', self._OVERLAY_MULTI_FLAG))
+                bes_mat.textures.pop(other, None)
+                bes_mat.texture_flags &= ~other_flag
+            bes_mat.textures[target] = BESTexture(filename=file, u_tile=bool(tile & 1), v_tile=bool(tile & 2),
+                                                  flags=self._coord_word(target, tile, no_mipmap))
+            bes_mat.texture_flags |= target_flag
             changed = True
         return changed
 
@@ -578,7 +679,9 @@ class BESExporter:
         for other, flag in self._LIGHTMAP_FLAGS.items():
             bes_mat.textures.pop(other, None)
             bes_mat.texture_flags &= ~flag
-        bes_mat.textures[slot] = BESTexture(filename=lm_file, u_tile=True, v_tile=True)
+        no_mipmap = bool(mat.get('bes_lightmap_no_mipmap', False))
+        bes_mat.textures[slot] = BESTexture(filename=lm_file, u_tile=True, v_tile=True,
+                                            flags=self._coord_word(slot, 3, no_mipmap) if no_mipmap else 0)
         bes_mat.texture_flags |= self._LIGHTMAP_FLAGS[slot]
         self._key_lightmap(mat, bes_mat)
         return True
@@ -621,6 +724,7 @@ class BESExporter:
             OVERLAY_UV: mat.get('bes_overlay_uv', OVERLAY_UV) if mat.get('bes_overlay') else OVERLAY_UV,
             MULTI_UV: mat.get('bes_multi_uv', MULTI_UV) if mat.get('bes_multi') else MULTI_UV,
             LIGHTMAP_UV: mat.get('bes_lightmap_uv', LIGHTMAP_UV) if mat.get('bes_lightmap') else LIGHTMAP_UV,
+            ENVIRONMENT_UV: mat.get('bes_env1_uv', ENVIRONMENT_UV) if mat.get('bes_env1') else ENVIRONMENT_UV,
         }
         return [custom.get(name, name) for name in pteromat_uv_names(bes_mat.texture_flags)]
 
@@ -637,7 +741,8 @@ class BESExporter:
             return None
 
         for node in mat.node_tree.nodes:
-            if node.type == 'TEX_IMAGE' and node.image:
+            if node.type == 'TEX_IMAGE' and node.image and node.name not in self._LAYER_NODE_NAMES \
+                    and node.label not in self._LAYER_NODE_NAMES:
                 # Get filename from image path
                 filepath = node.image.filepath
                 if filepath:
@@ -1122,6 +1227,7 @@ class BESExporter:
             # Add Scene Root's children directly (sorted by import order)
             sorted_children = sorted(scene_root_obj.children,
                                      key=lambda c: c.get('bes_import_order', float('inf')))
+            self._plan_instances(sorted_children)
             for child_obj in sorted_children:
                 child_node = self._convert_object(child_obj)
                 if child_node:
@@ -1134,11 +1240,75 @@ class BESExporter:
                 name_hash=calculate_name_hash("Scene Root"),
             )
             # Add objects as children of root
+            self._plan_instances(self._objects)
             for obj in self._objects:
                 child_node = self._convert_object(obj)
                 if child_node:
                     child_node.parent = bes_file.root_node
                     bes_file.root_node.children.append(child_node)
+
+    def _plan_instances(self, top_objects: List[bpy.types.Object]):
+        """Give mesh objects that share their mesh data a mesh instance ID
+        (chunk 0x36).
+
+        The first object of a group (in export order; an imported group's
+        geometry carrier, 'bes_instance_source', first) writes the geometry,
+        the others an empty MODEL with the same ID: the game gives them the
+        carrier's mesh after loading (logs.dll FUN_100072c0). Only objects
+        drawn normally take part: collision ('^K', '^S'), shadow ('$') and
+        auxiliary ('!') objects are built by other code that ignores the ID
+        (unless imported with one, which is kept for the round trip).
+        Objects with modifiers or object-linked materials are written with
+        their own geometry, since their result differs from the shared mesh.
+        """
+        self._instance_ids: Dict[str, int] = {}
+        self._instance_sources: Set[str] = set()
+
+        ordered = []
+
+        def walk(obj):
+            ordered.append(obj)
+            for child in sorted(obj.children, key=lambda c: c.get('bes_import_order', float('inf'))):
+                walk(child)
+
+        for obj in top_objects:
+            walk(obj)
+
+        groups: Dict[str, List[bpy.types.Object]] = {}
+        for obj in ordered:
+            if obj.type != 'MESH' or obj.data is None or obj.modifiers:
+                continue
+            if any(slot.link == 'OBJECT' for slot in obj.material_slots):
+                continue
+            # (imported members keep their ID: some game files give one to
+            # '!' objects too)
+            if self._get_export_name(obj).startswith(('$', '^K', '^S', '!')) \
+                    and obj.get('bes_instance_id') is None:
+                continue
+            groups.setdefault(obj.data.name, []).append(obj)
+
+        groups = [members for members in groups.values() if len(members) > 1]
+        # Imported groups keep their IDs (the file's order) when they are
+        # still unambiguous; the rest are numbered after them
+        used: Set[int] = set()
+        keep: Dict[int, int] = {}
+        for index, members in enumerate(groups):
+            stored = {m.get('bes_instance_id') for m in members}
+            if len(stored) == 1 and None not in stored:
+                value = int(next(iter(stored)))
+                if value > 0 and value not in used:
+                    used.add(value)
+                    keep[index] = value
+        next_id = max(used, default=0) + 1
+        for index, members in enumerate(groups):
+            instance_id = keep.get(index)
+            if instance_id is None:
+                instance_id = next_id
+                next_id += 1
+            source = next((m for m in members if m.get('bes_instance_source')), members[0])
+            self._instance_sources.add(source.name)
+            for member in members:
+                self._instance_ids[member.name] = instance_id
 
     def _get_export_name(self, obj: bpy.types.Object) -> str:
         """Get the proper export name with prefix restored.
@@ -1167,6 +1337,10 @@ class BESExporter:
             return '^SK' + name
         elif obj_type == 'auxiliary' and not name.startswith('!'):
             return '!' + name
+        elif obj_type in ('shadow', 'flag80'):
+            prefix = PREFIX_FOR_TYPE[obj_type]
+            if not name.startswith(prefix):
+                return prefix + name
         elif obj_type == 'effect':
             # Reconstruct effect sphere name
             if not name.startswith('@'):
@@ -1204,8 +1378,24 @@ class BESExporter:
         # Set transform: absolute (model-space) matrix, as BES 0008 stores it
         node.transform = self._node_transform(obj)
 
-        # Convert mesh data - one mesh per material
-        if obj.type == 'MESH' and obj.data:
+        instance_id = getattr(self, '_instance_ids', {}).get(obj.name)
+        node.instance_id = instance_id
+        is_instance = instance_id is not None and obj.name not in self._instance_sources
+
+        # Node keyframes (chunk 0x37, ignored by the game) from the imported file
+        keyframes = obj.get('bes_node_keyframes')
+        if keyframes:
+            try:
+                node.keyframes_raw = bytes.fromhex(keyframes)
+                node.has_model = True
+            except (ValueError, TypeError):
+                pass
+
+        # Convert mesh data - one mesh per material (an instance takes the
+        # geometry of its group's carrier in the game)
+        if is_instance:
+            node.has_model = True
+        elif obj.type == 'MESH' and obj.data:
             meshes = self._convert_meshes(obj)
             node.meshes.extend(meshes)
 
@@ -1542,7 +1732,11 @@ class BESExporter:
         layers = [main_layer]
         for name in names[1:]:
             layer = mesh_data.uv_layers.get(name)
-            if layer is None:
+            if layer is None and name == ENVIRONMENT_UV:
+                # The game generates environment coordinates (reflection
+                # texgen); the set only keeps the vertex layout
+                layer = main_layer
+            elif layer is None:
                 message = (f"{obj.name}: material '{mat.name}' needs UV map '{name}', which the mesh "
                            f"does not have; the main UV map was written in its place")
                 if message not in self._warnings:
@@ -1596,6 +1790,10 @@ class BESExporter:
             'bes_original_transform',
             'bes_source_file',
             'bes_collision_chunk',
+            'bes_instance_id',
+            'bes_instance_source',
+            'bes_node_keyframes',
+            'bes_is_shadow',
             # Bone part related
             'bes_is_bone_part',
             'bes_bone_name',

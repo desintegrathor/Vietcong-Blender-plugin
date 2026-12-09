@@ -38,15 +38,28 @@ PROPERTY_KEYS = {
     'Lod': ('lod_list', [], 'LOD switch distances, -1 = hide last'),
     'LastLodAlpha': ('int', 0, '1 = enable alpha fade for last LOD'),
     'AlphaMult': ('float', 0.8, 'alpha multiplier for fading'),
+    'Dol': ('float', 0, 'distance of LOD fade (the game squares it)'),
+    'DolNoAlpha': ('int', 0, '1 = no alpha fade at the Dol distance'),
+    'ClipDist': ('float', 0, 'clip distance of the object'),
+
+    # Texture animation (logs.dll FUN_10006c50). TexMove may appear several
+    # times (one per texture layer 0-2).
+    'TexMove': ('tex_move', [], 'layer, du, dv (UV scroll per second)'),
+    'TexPing': ('mixed_list', [0, 0, 0, 0, 0, 0, 0, 0, 0],
+                'layer, u_speed, u_min, u_max, u_loop, v_speed, v_min, v_max, v_loop'),
+    'BarAnim': ('mixed_list', [0, 0], 'two ints (bar animation)'),
 
     # Physics - Collision
     'Phy_WPObstacle': ('int', 0, '1 = waypoint obstacle'),
     'Phy_defmat': ('string', '- ', 'default collision material code'),
     'Phy_colshp': ('int', -1, 'collision shape for player/AI'),
     'Phy_misshp': ('int', -1, 'collision shape for missiles'),
+    'Phy_status': ('int', 0, '1, 2 or 3: physics flags 0x2, 0x1, 0x1|0x10'),
 
     # Physics - Dynamic
     'Phy_weight': ('float', 0, 'object weight in kg'),
+    'Phy_moment': ('float', 0, 'moment of inertia'),
+    'Phy_density': ('float', 0, 'density'),
     'Phy_collide': ('int', 0, '1 = collide with PC/NPC'),
     'Phy_acceptforce': ('int', 0, '1 = accept force from PC/NPC'),
     'Phy_trash': ('int', 0, '1 = dont collide with other trash'),
@@ -62,7 +75,10 @@ PROPERTY_KEYS = {
     # Sector / Portal / Occluder
     'Sector': ('int', 0, '1 = is sector'),
     'Ocluder': ('int', 0, '1 = is occluder'),
-    'Portal': ('float_list', [0, 0, 0, 0, 0, 0, 0], 'max_dist, half_dist, fade_dist, r, g, b, angle'),
+    # The game reads 'fffiii' (3 distances, then the colour as 3 ints);
+    # older versions of this plugin wrote a 7th value (an angle), which the
+    # game ignores and which is still read
+    'Portal': ('mixed_list', [0, 0, 0, 0, 0, 0], 'max_dist, half_dist, fade_dist, r, g, b'),
 
     # Ladder
     'Ladder': ('int', 0, '1 = upper exit forward, 2 = upper exit backward'),
@@ -97,6 +113,13 @@ def parse_user_properties(raw_text: str) -> Dict[str, Any]:
         key, value = line.split('=', 1)
         key = key.strip()
         value = value.strip()
+
+        # TexMove can appear once per texture layer
+        if key == 'TexMove':
+            parsed = _parse_value(value, 'mixed_list')
+            if parsed is not None:
+                result.setdefault('TexMove', []).append(parsed)
+            continue
 
         # Special handling for Lod (can appear multiple times)
         if key == 'Lod':
@@ -175,6 +198,15 @@ def serialize_user_properties(props: Dict[str, Any]) -> str:
                     lines.append(f'Lod={int(lod_val) if lod_val == int(lod_val) else lod_val}')
             continue
 
+        # One TexMove line per layer
+        if key == 'TexMove' and isinstance(value, list):
+            entries = value if value and isinstance(value[0], (list, tuple)) else [value]
+            for entry in entries:
+                if entry:
+                    lines.append('TexMove=' + ','.join(
+                        str(int(v) if isinstance(v, float) and v == int(v) else v) for v in entry))
+            continue
+
         # Skip empty/default values
         if value is None:
             continue
@@ -185,7 +217,9 @@ def serialize_user_properties(props: Dict[str, Any]) -> str:
         if value == 0 and key in ['Phy_WPObstacle', 'Phy_collide', 'Phy_acceptforce',
                                    'Phy_trash', 'Phy_synchronize', 'glass_dummy',
                                    'glass_dont_rotate', 'glass_dont_mirror',
-                                   'Sector', 'Ocluder', 'Ladder', 'LastLodAlpha']:
+                                   'Sector', 'Ocluder', 'Ladder', 'LastLodAlpha',
+                                   'Phy_status', 'DolNoAlpha', 'Dol', 'ClipDist',
+                                   'Phy_moment', 'Phy_density']:
             continue
 
         # Format value
@@ -328,19 +362,56 @@ def apply_properties_to_object(obj, props: Dict[str, Any]) -> None:
         bes.sector_type = '2'
     elif 'Portal' in props:
         vals = props['Portal']
-        if len(vals) >= 7:
+        if len(vals) >= 6:
             bes.sector_type = '3'
             bes.portal_max_dist = vals[0]
             bes.portal_half_dist = vals[1]
             bes.portal_fade_dist = vals[2]
-            bes.portal_color = (vals[3] / 254.0, vals[4] / 254.0, vals[5] / 254.0)
-            bes.portal_angle = vals[6]
+            bes.portal_color = tuple(min(max(v / 254.0, 0.0), 1.0) for v in vals[3:6])
+            if len(vals) >= 7:
+                bes.portal_angle = vals[6]  # old 7-value data (ignored by the game)
 
     # Ladder
     if 'Ladder' in props:
         val = props['Ladder']
         if val in [1, 2]:
             bes.ladder_type = str(val)
+
+    # Physics status / inertia
+    if 'Phy_status' in props and props['Phy_status'] in (1, 2, 3):
+        bes.phy_status = str(props['Phy_status'])
+    if 'Phy_moment' in props:
+        bes.phy_moment = props['Phy_moment']
+    if 'Phy_density' in props:
+        bes.phy_density = props['Phy_density']
+
+    # LOD fade / clip distance
+    if 'Dol' in props:
+        bes.dol = props['Dol']
+    if 'DolNoAlpha' in props:
+        bes.dol_no_alpha = bool(props['DolNoAlpha'])
+    if 'ClipDist' in props:
+        bes.clip_dist = props['ClipDist']
+
+    # Texture animation
+    if 'TexMove' in props:
+        for entry in props['TexMove']:
+            if len(entry) >= 3 and 0 <= int(entry[0]) <= 2:
+                bes.tex_move = True
+                bes.tex_move_layer = str(int(entry[0]))
+                bes.tex_move_speed = (float(entry[1]), float(entry[2]))
+                break
+    if 'TexPing' in props and len(props['TexPing']) >= 9:
+        v = props['TexPing']
+        bes.tex_ping = True
+        bes.tex_ping_layer = str(int(v[0])) if 0 <= int(v[0]) <= 2 else '0'
+        bes.tex_ping_u = (float(v[1]), float(v[2]), float(v[3]))
+        bes.tex_ping_u_loop = int(v[4])
+        bes.tex_ping_v = (float(v[5]), float(v[6]), float(v[7]))
+        bes.tex_ping_v_loop = int(v[8])
+    if 'BarAnim' in props and len(props['BarAnim']) >= 2:
+        bes.bar_anim = True
+        bes.bar_anim_values = (int(props['BarAnim'][0]), int(props['BarAnim'][1]))
 
 
 def read_properties_from_object(obj) -> Dict[str, Any]:
@@ -458,11 +529,35 @@ def read_properties_from_object(obj) -> Dict[str, Any]:
             int(color[0] * 254),
             int(color[1] * 254),
             int(color[2] * 254),
-            bes.portal_angle
         ]
 
     # Ladder
     if hasattr(bes, 'ladder_type') and bes.ladder_type != '0':
         props['Ladder'] = int(bes.ladder_type)
+
+    # Physics status / inertia
+    if getattr(bes, 'phy_status', '0') != '0':
+        props['Phy_status'] = int(bes.phy_status)
+    if getattr(bes, 'phy_moment', 0.0) > 0:
+        props['Phy_moment'] = bes.phy_moment
+    if getattr(bes, 'phy_density', 0.0) > 0:
+        props['Phy_density'] = bes.phy_density
+
+    # LOD fade / clip distance
+    if getattr(bes, 'dol', 0.0) > 0:
+        props['Dol'] = bes.dol
+    if getattr(bes, 'dol_no_alpha', False):
+        props['DolNoAlpha'] = 1
+    if getattr(bes, 'clip_dist', 0.0) > 0:
+        props['ClipDist'] = bes.clip_dist
+
+    # Texture animation
+    if getattr(bes, 'tex_move', False):
+        props['TexMove'] = [[int(bes.tex_move_layer), bes.tex_move_speed[0], bes.tex_move_speed[1]]]
+    if getattr(bes, 'tex_ping', False):
+        props['TexPing'] = [int(bes.tex_ping_layer), *bes.tex_ping_u, int(bes.tex_ping_u_loop),
+                            *bes.tex_ping_v, int(bes.tex_ping_v_loop)]
+    if getattr(bes, 'bar_anim', False):
+        props['BarAnim'] = [int(bes.bar_anim_values[0]), int(bes.bar_anim_values[1])]
 
     return props

@@ -73,7 +73,15 @@ class ChunkType(IntEnum):
     FACES = 0x0033  # Face indices
     PROPERTIES = 0x0034  # User properties (INI format)
     TRANSFORM = 0x0035  # Transformation matrix
-    UNKNOWN_36 = 0x0036  # Unknown chunk type
+    # Mesh instance ID inside MODEL (uint32, 1..n per file). logs.dll
+    # FUN_10007950 registers every object carrying it (FUN_100071b0); after
+    # the file is loaded FUN_100072c0 gives all members of an ID without
+    # geometry (MODEL with 0 meshes) the mesh of the member that has one.
+    MESH_INSTANCE = 0x0036
+    UNKNOWN_36 = 0x0036  # Old name of MESH_INSTANCE
+    # Node keyframes inside MODEL (16 bytes, e.g. 01 00 00 00 00 00 00 00
+    # 64 00 00 00 a0 00 00 00); BES_Load skips it ("Unsolved chunk")
+    NODE_KEYFRAMES = 0x0037
     BBOX = 0x0038  # Bounding box (3 floats)
 
     # Skeletal animation (version 0008+)
@@ -137,55 +145,74 @@ VERTEX_UV_SIZE = 8  # Per texture coordinate set (U + V, 4 bytes each)
 # =============================================================================
 
 class StdMatTexFlag(IntFlag):
-    """Standard material texture map flags.
+    """Standard material (0x1001) texture map flags, as the game reads them.
 
-    Mapping verified from IDA analysis of BesExport.dlu (sub_8981D60):
-    - Slot 1 (Diffuse)      → 0x001
-    - Slot 11 (Opacity)     → 0x002
-    - Slot 8 (Bump)         → 0x004
-    - Slot 0 (Ambient)      → 0x008
-    - Slot 2 (Specular)     → 0x010
-    - Slot 3 (Spec Level)   → 0x020
-    - Slot 4 (Glossiness)   → 0x040
-    - Slot 5 (Self-Illum)   → 0x080
-    - Slot 7 (Displacement) → 0x200
-    - Slot 9 (Filter)       → 0x400
-    - Slot 10 (Reflection)  → 0x800
-
-    IMPORTANT: UV order in vertex data differs from flag bit order!
-    See STANDARD_UV_ORDER for correct vertex data ordering.
+    logs.dll BES loader (FUN_10008dc0, case 0x1001): only 0x001, 0x002,
+    0x200, 0x400 and 0x800 are used; it reads their records in that order
+    and then skips the records of the other bits (logging them under the
+    BES_TEX_* names below). The renderer (pd3d8 CreateFrame) adds the shader
+    bits: 0x002 +2, 0x400 +4, 0x800 +8, 0x200 +0x10.
     """
 
-    DIFFUSE = 0x001  # Slot 1 - Diffuse color map
-    OPACITY = 0x002  # Slot 11 - Opacity map
-    BUMP = 0x004  # Slot 8 - Bump map
-    AMBIENT = 0x008  # Slot 0 - Ambient color map
-    SPECULAR = 0x010  # Slot 2 - Specular color map
-    SPECULAR_LEVEL = 0x020  # Slot 3 - Specular level map
-    GLOSSINESS = 0x040  # Slot 4 - Glossiness map
-    SELF_ILLUM = 0x080  # Slot 5 - Self-illumination map
-    # 0x100 - unused
-    DISPLACEMENT = 0x200  # Slot 7 - Displacement map
-    FILTER = 0x400  # Slot 9 - Filter color map
-    REFLECTION = 0x800  # Slot 10 - Reflection map
+    DIFFUSE = 0x001  # Diffuse #1
+    STRUCTURE = 0x002  # Diffuse #2 (structure / detail), shader +2
+    BUMP = 0x004  # BES_TEX_BUMP, ignored
+    AMBIENT = 0x008  # BES_TEX_AMBIENT, ignored
+    SPECULAR = 0x010  # BES_TEX_SPECULAR, ignored
+    SPECULAR_LEVEL = 0x020  # BES_TEX_SHININESS, ignored
+    GLOSSINESS = 0x040  # ignored
+    SELF_ILLUM = 0x080  # BES_TEX_SELFILUM, ignored
+    OPACITY = 0x100  # BES_TEX_OPACITY, ignored (record kept for round trip)
+    OVERLAY = 0x200  # Overlay, shader +0x10
+    ENVIRONMENT_1 = 0x400  # Environment #1 (reflection texgen), shader +4
+    ENVIRONMENT_2 = 0x800  # Environment #2, shader +8
 
 
-# UV coordinate order in vertex data for Standard materials
-# Maps from vertex UV index to StdMatTexFlag
-# Order verified from IDA analysis - matches 3ds Max slot indices
-STANDARD_UV_ORDER = [
-    StdMatTexFlag.AMBIENT,        # UV0 - Slot 0
-    StdMatTexFlag.DIFFUSE,        # UV1 - Slot 1
-    StdMatTexFlag.SPECULAR,       # UV2 - Slot 2
-    StdMatTexFlag.SPECULAR_LEVEL, # UV3 - Slot 3
-    StdMatTexFlag.GLOSSINESS,     # UV4 - Slot 4
-    StdMatTexFlag.SELF_ILLUM,     # UV5 - Slot 5
-    StdMatTexFlag.FILTER,         # UV6 - Slot 9 (Filter moved to UV6)
-    StdMatTexFlag.BUMP,           # UV7 - Slot 8
-    StdMatTexFlag.REFLECTION,     # UV8 - Slot 10
-    StdMatTexFlag.OPACITY,        # UV9 - Slot 11
-    StdMatTexFlag.DISPLACEMENT,   # UV10 - Slot 7
-]
+# Bit 0 of the first dword of a Standard material
+STDMAT_TWO_SIDED = 0x01
+
+# Standard material slot names by flag
+STDMAT_SLOT_NAMES = {
+    StdMatTexFlag.DIFFUSE: 'diffuse',
+    StdMatTexFlag.STRUCTURE: 'structure',
+    StdMatTexFlag.BUMP: 'bump',
+    StdMatTexFlag.AMBIENT: 'ambient',
+    StdMatTexFlag.SPECULAR: 'specular',
+    StdMatTexFlag.SPECULAR_LEVEL: 'specular_level',
+    StdMatTexFlag.GLOSSINESS: 'glossiness',
+    StdMatTexFlag.SELF_ILLUM: 'self_illum',
+    StdMatTexFlag.OPACITY: 'opacity',
+    StdMatTexFlag.OVERLAY: 'overlay',
+    StdMatTexFlag.ENVIRONMENT_1: 'environment_1',
+    StdMatTexFlag.ENVIRONMENT_2: 'environment_2',
+}
+
+# Slot names of plugin versions before the engine mapping was known (the
+# 3ds Max slot names): 0x002 'opacity', 0x200 'displacement', 0x400
+# 'filter', 0x800 'reflection'; 0x100 was not read
+STDMAT_LEGACY_SLOT_NAMES = {
+    'opacity': 'structure',
+    'displacement': 'overlay',
+    'filter': 'environment_1',
+    'reflection': 'environment_2',
+}
+
+# Order of the texture records in the chunk, as the game's loader reads them:
+# the five used maps first, then the skipped ones in bit order. Every shipped
+# file has the records in ascending bit order; the two orders only differ
+# when an ignored bit is combined with 0x200/0x400/0x800, which no shipped
+# file does (the game would misread such a file written in bit order).
+STDMAT_RECORD_ORDER = (
+    StdMatTexFlag.DIFFUSE, StdMatTexFlag.STRUCTURE, StdMatTexFlag.OVERLAY,
+    StdMatTexFlag.ENVIRONMENT_1, StdMatTexFlag.ENVIRONMENT_2,
+    StdMatTexFlag.BUMP, StdMatTexFlag.AMBIENT, StdMatTexFlag.SPECULAR,
+    StdMatTexFlag.SPECULAR_LEVEL, StdMatTexFlag.GLOSSINESS, StdMatTexFlag.SELF_ILLUM,
+    StdMatTexFlag.OPACITY,
+)
+
+# Maps the game draws from a Standard material
+STDMAT_ENGINE_MAPS = (StdMatTexFlag.DIFFUSE | StdMatTexFlag.STRUCTURE | StdMatTexFlag.OVERLAY
+                      | StdMatTexFlag.ENVIRONMENT_1 | StdMatTexFlag.ENVIRONMENT_2)
 
 
 # =============================================================================
@@ -297,13 +324,20 @@ TRANSPARENCY_NAMES = {
 # =============================================================================
 
 class TexCoordFlag(IntFlag):
-    """Texture coordinate tiling/mirroring flags."""
+    """Low bits of a texture record's coordinate word (Standard and PteroMat).
+
+    0x01/0x02 wrap (tile) the texture along u/v, otherwise it is clamped;
+    0x10 loads the texture without mipmaps. PteroMat records carry their
+    layer bit in the upper half (0x10000 dif1 ... 0x800000 overlay
+    multitexture).
+    """
 
     U_TILE = 0x01
     V_TILE = 0x02
     U_MIRROR = 0x04
     V_MIRROR = 0x08
-    UNKNOWN = 0x10  # Unknown flag seen in some files
+    NO_MIPMAP = 0x10
+    UNKNOWN = 0x10  # Old name of NO_MIPMAP
 
 
 # =============================================================================
@@ -476,11 +510,16 @@ IFL_EXTENSION = '.ifl'  # Animated texture list
 # Object Prefix Types (from Pteromatic documentation)
 # =============================================================================
 
-# Collision mesh prefixes
+# Collision mesh prefixes. The game's loader (logs.dll FUN_10008dc0) compares
+# the first two characters with '^K' (player collision, node type 0xB) and
+# '^S' (missile collision, type 0xC), both built by FUN_10008310 from the
+# mesh, or on a dummy without mesh from its box (a cube) or, for '^SK', a
+# sphere. '^SF' is just the most common '^S' name in the shipped files.
 COLLISION_PREFIXES = {
-    '^K': 'player',      # Player collision (default collision mesh)
-    '^SF': 'bullets',    # Bullet-only collision (shoot-through for players)
-    '^SK': 'sphere',     # Sphere Dummy collision
+    '^K': 'player',      # Player collision (mesh, or the dummy's box)
+    '^SF': 'bullets',    # Missile (bullet) collision, the common spelling of '^S'
+    '^SK': 'sphere',     # Missile collision sphere on a dummy
+    '^S': 'bullets',     # Missile (bullet) collision (mesh, or a cube on a dummy)
 }
 
 # Special object prefixes
@@ -488,10 +527,22 @@ SPECIAL_PREFIXES = {
     '!': 'auxiliary',    # Auxiliary/helper object (not rendered)
     '@': 'effect',       # Effect sphere (water, slowdown zones)
     '>': 'lod_hidden',   # Hidden LOD level (can stack: >>, >>>)
+    '$': 'shadow',       # Custom shadow mesh (FUN_100181c0), not drawn
+    '*': 'flag80',       # Drawn normally; the loader sets node flag 0x80
 }
 
 # All prefixes combined for detection (longest first for proper matching)
-ALL_PREFIXES = ['^SF', '^SK', '^K', '!', '@', '>']
+ALL_PREFIXES = ['^SF', '^SK', '^K', '^S', '!', '@', '>', '$', '*']
+
+# Object type -> prefix written for it when the name has none
+PREFIX_FOR_TYPE = {
+    'player': '^K',
+    'bullets': '^SF',
+    'sphere': '^SK',
+    'auxiliary': '!',
+    'shadow': '$',
+    'flag80': '*',
+}
 
 
 # =============================================================================
@@ -526,11 +577,13 @@ class PhysicsShape(IntEnum):
 # =============================================================================
 
 class PhysicsStatus(IntEnum):
-    """Physics object status (Phy_status)."""
+    """Physics object status (Phy_status), as logs.dll FUN_10005f70 reads it:
+    only 1, 2 and 3 do anything. They set bits of the object's physics flags
+    (1 -> 0x2, 2 -> 0x1, 3 -> 0x1 | 0x10); other values are ignored."""
 
-    STATIC = 0     # Static object (doesn't move)
-    DYNAMIC = 1    # Dynamic object (physics simulated)
-    KINEMATIC = 2  # Kinematic object (animated, affects physics)
+    STATUS_1 = 1  # physics flag 0x2
+    STATUS_2 = 2  # physics flag 0x1
+    STATUS_3 = 3  # physics flags 0x1 | 0x10
 
 
 # =============================================================================

@@ -30,15 +30,17 @@ class ValidationResult:
         return not self.has_errors
 
 
-# Object naming prefixes and their meanings
+# Object naming prefixes and their meanings (logs.dll BES loader)
 VALID_PREFIXES = {
-    '^K': 'Collision mesh (uses physics)',
-    '^SF': 'Sector/Fake sector',
-    '^SK': 'Skeleton bone',
-    '^SL': 'Slot',
-    '!': 'Hidden object',
-    '@': 'Target/Helper',
-    '>': 'LOD parent',
+    '^K': 'Player collision (mesh, or the box of a dummy)',
+    '^SF': 'Missile (bullet) collision',
+    '^SK': 'Missile collision sphere (dummy)',
+    '^S': 'Missile (bullet) collision (mesh, or a cube on a dummy)',
+    '$': 'Custom shadow mesh (not drawn)',
+    '*': 'Drawn normally, node flag 0x80',
+    '!': 'Auxiliary object (not drawn)',
+    '@': 'Effect sphere',
+    '>': 'Hidden LOD level',
 }
 
 # Limits. The exporter writes one BES mesh per material of an object, and
@@ -103,8 +105,9 @@ def validate_mesh(obj: bpy.types.Object, result: ValidationResult) -> None:
         label = _material_label(mesh, mat_index)
         if vert_count > MAX_VERTICES_PER_MESH:
             result.errors.append(
-                f"'{name}' ({label}): Too many vertices ({vert_count}) in one mesh, "
-                f"max is {MAX_VERTICES_PER_MESH} per material"
+                f"'{name}' ({label}): Too many vertices ({vert_count}) in one mesh part, "
+                f"max is {MAX_VERTICES_PER_MESH} per material (the game's indices are 16-bit); "
+                f"split the object or its material"
             )
         if face_count > MAX_FACES_PER_MESH:
             result.errors.append(
@@ -120,6 +123,15 @@ def validate_mesh(obj: bpy.types.Object, result: ValidationResult) -> None:
                     f"'{name}': Vertex {i} has invalid coordinate (NaN/Inf)"
                 )
                 break
+
+    # Vertex colours: the exporter never writes them (the game's vertex
+    # format with colours misreads the UVs), so they are lost
+    color_attributes = getattr(mesh, 'color_attributes', None)
+    if color_attributes is not None and len(color_attributes) > 0:
+        result.warnings.append(
+            f"'{name}': Has vertex colours ({', '.join(a.name for a in color_attributes)}); "
+            f"they are not exported (the game misreads UVs of vertices with colours)"
+        )
 
     # Check for UV maps
     if not mesh.uv_layers:
@@ -196,23 +208,75 @@ def validate_object_name(obj: bpy.types.Object, result: ValidationResult) -> Non
             f"'{name}': Contains invalid characters: {found_invalid}"
         )
 
-    # Validate prefixes
-    for prefix in VALID_PREFIXES.keys():
-        if name.startswith(prefix):
-            # Valid prefix found
-            return
+    # Validate prefixes. The game compares two characters for '^K'/'^S'
+    # (anything after '^S' is a missile collision), so only other '^'
+    # names are unknown.
+    if name.startswith('^') and not name.startswith(('^K', '^S')):
+        result.warnings.append(
+            f"'{name}': Unknown prefix '{name[:2]}' (the game knows '^K' player and '^S' missile collision)"
+        )
 
-    # Check for unknown special prefix
-    if name.startswith(('^', '!', '@', '>')):
-        first_char = name[0]
-        if name.startswith('^'):
-            # Get the full prefix (up to 3 chars)
-            prefix_end = min(3, len(name))
-            prefix = name[:prefix_end]
-            if prefix not in VALID_PREFIXES:
-                result.warnings.append(
-                    f"'{name}': Unknown prefix '{prefix}'"
-                )
+    # Objects the game builds without drawing them: the instance ID (shared
+    # mesh) does not apply to them
+    if obj.type == 'MESH' and name.startswith(('$', '^K', '^S', '!')) and obj.data and obj.data.users > 1:
+        result.info.append(
+            f"'{name}': Shares its mesh, but '{name[:2] if name.startswith('^') else name[0]}' objects "
+            f"are written with their own copy"
+        )
+
+    # Physics/portal/texture-animation values the game reads
+    _validate_user_properties(obj, result)
+
+
+def _validate_user_properties(obj: bpy.types.Object, result: ValidationResult) -> None:
+    """Values of user properties the game would ignore or misread."""
+    text = obj.get('bes_user_properties')
+    if not text:
+        return
+    try:
+        from ..properties.props_parser import parse_user_properties
+        props = parse_user_properties(str(text))
+    except Exception:
+        return
+    name = obj.name
+    status = props.get('Phy_status')
+    if status is not None and status not in (1, 2, 3):
+        result.warnings.append(f"'{name}': Phy_status={status} is ignored by the game (only 1, 2 and 3 are read)")
+    portal = props.get('Portal')
+    if isinstance(portal, list) and len(portal) not in (6, 7):
+        result.warnings.append(f"'{name}': Portal has {len(portal)} values; the game reads 6 (fffiii)")
+    for entry in props.get('TexMove', []) or []:
+        if not entry or len(entry) < 3 or not 0 <= int(entry[0]) <= 2:
+            result.warnings.append(f"'{name}': TexMove must be layer (0-2), du, dv")
+    ping = props.get('TexPing')
+    if isinstance(ping, list) and (len(ping) != 9 or not 0 <= int(ping[0]) <= 2):
+        result.warnings.append(
+            f"'{name}': TexPing must be layer (0-2), uSpd, uMin, uMax, uLoop, vSpd, vMin, vMax, vLoop")
+
+
+def _material_for_export(mat: bpy.types.Material):
+    """The BES material the exporter would write for `mat`."""
+    from ..exporters.bes_exporter import BESExporter
+    exporter = BESExporter(bpy.context, '', {})
+    return exporter._create_bes_material(mat)
+
+
+def material_shader_id(mat: bpy.types.Material) -> Optional[int]:
+    """Shader ID the game draws the exported material with, or None for a
+    PteroLayer (which the game does not read)."""
+    from ..core.bes_types import BESPteroMat, BESStandardMaterial
+    from ..core.shader_ids import pteromat_shader_id, stdmat_shader_id
+    bes_mat = _material_for_export(mat)
+    if isinstance(bes_mat, BESPteroMat):
+        return pteromat_shader_id(bes_mat.texture_flags, (t.flags for t in bes_mat.textures.values()))
+    if isinstance(bes_mat, BESStandardMaterial):
+        flags = 0
+        from ..core.constants import STDMAT_SLOT_NAMES
+        for flag, slot in STDMAT_SLOT_NAMES.items():
+            if slot in bes_mat.textures:
+                flags |= flag
+        return stdmat_shader_id(flags)
+    return None
 
 
 def validate_material(mat: bpy.types.Material, result: ValidationResult) -> None:
@@ -224,6 +288,28 @@ def validate_material(mat: bpy.types.Material, result: ValidationResult) -> None
         return
 
     bes = mat.bes
+
+    # PteroLayer (0x1004): the game's loader skips the chunk ("Unsolved
+    # chunk"), so faces with it get no material
+    if getattr(bes, 'material_type', 'pteromat') == 'pterolayer':
+        result.warnings.append(
+            f"Material '{name}': PteroLayer is ignored by the game (its faces get no material); "
+            f"set the type to PteroMat to convert it"
+        )
+    else:
+        # Texture layers: only combinations with a shader file are drawn
+        try:
+            shader = material_shader_id(mat)
+        except Exception as exc:  # the exporter's own errors show at export
+            shader = None
+            result.info.append(f"Material '{name}': shader ID not computed ({exc})")
+        if shader is not None:
+            from ..core.shader_ids import is_shipped, describe_shader, shader_hint
+            if not is_shipped(shader):
+                result.errors.append(
+                    f"Material '{name}': texture layers give shader {describe_shader(shader)}, which the "
+                    f"game has no shader for (its faces are not drawn). {shader_hint(shader)}"
+                )
 
     # Check collision material code
     if bes.collision_material:
@@ -257,7 +343,7 @@ def validate_material(mat: bpy.types.Material, result: ValidationResult) -> None
             texture_names.extend(json.loads(mat.get('bes_texture_names', '{}')).values())
         except (ValueError, TypeError):
             pass
-        for key in ('bes_lightmap', 'bes_multi', 'bes_overlay'):
+        for key in ('bes_lightmap', 'bes_multi', 'bes_overlay', 'bes_env1', 'bes_env2'):
             if mat.get(key):
                 texture_names.append(mat[key])
 

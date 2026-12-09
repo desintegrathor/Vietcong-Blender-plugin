@@ -38,6 +38,7 @@ from ..core.constants import (
     ALL_PREFIXES,
     NodeType,
     TRANSPARENCY_UI_VALUES,
+    TransparencyType,
 )
 from ..utils.math_utils import bes_to_blender_uv, bes_to_blender_coords
 from ..properties import parse_user_properties, apply_properties_to_object
@@ -90,7 +91,7 @@ def _show_render_settings(mat, transparency_type: int, two_sided: bool, faceted:
 
 
 def is_collision_object(name: str) -> bool:
-    """Check if object is collision mesh (^K, ^SF, ^SK prefix).
+    """Check if object is collision mesh (^K or ^S... prefix).
 
     Args:
         name: Object name
@@ -107,8 +108,9 @@ def is_collision_object(name: str) -> bool:
 def get_object_type(name: str) -> tuple:
     """Get object type and clean name from prefix.
 
-    Detects collision prefixes (^K, ^SF, ^SK), effect spheres (@),
-    auxiliary objects (!), and LOD objects (>).
+    Detects collision prefixes (^K, ^S/^SF, ^SK), effect spheres (@),
+    auxiliary objects (!), LOD objects (>), custom shadow meshes ($) and
+    '*' objects (node flag 0x80).
 
     Note: _LOD suffix objects are NOT detected here - LOD is determined
     by User Defined Properties (Lod=N) from the BES file.
@@ -269,6 +271,15 @@ class BESImporter:
                 if key in scene:
                     del scene[key]
 
+        # Mesh instances (chunk 0x36): ID -> the member node with geometry,
+        # and ID -> the Blender mesh all members share. The game gives every
+        # member without meshes the geometry of the one that has them
+        # (logs.dll FUN_100072c0), so they import as linked duplicates.
+        self._instance_sources: Dict[int, BESNode] = {}
+        self._instance_meshes: Dict[int, bpy.types.Mesh] = {}
+        if self.bes_file.root_node:
+            self._collect_instance_sources(self.bes_file.root_node)
+
         # Import scene hierarchy
         if self.bes_file.root_node:
             self._import_node(self.bes_file.root_node, None)
@@ -276,6 +287,13 @@ class BESImporter:
         # Import skeletal bone parts if this is a skeletal model
         if self.bes_file.skeleton:
             self._import_skeleton(self.bes_file.skeleton)
+
+    def _collect_instance_sources(self, node: BESNode) -> None:
+        """Map each mesh instance ID to its first member with geometry."""
+        if node.instance_id is not None and node.meshes:
+            self._instance_sources.setdefault(node.instance_id, node)
+        for child in node.children:
+            self._collect_instance_sources(child)
 
     def _source_name(self) -> str:
         """The imported file's name without extension ('bes_source_file')."""
@@ -417,6 +435,15 @@ class BESImporter:
 
             if 'diffuse_3' in bes_mat.textures:
                 self._add_overlay_texture(mat, bes_mat.textures['diffuse_3'], principled, 'diffuse_3', 'OVERLAY')
+            if 'overlay_multi' in bes_mat.textures:
+                self._add_overlay_texture(mat, bes_mat.textures['overlay_multi'], principled, 'overlay_multi',
+                                          'OVERLAY')
+
+            # Environment maps: camera-space reflection texgen in the game
+            for slot in ('environment_1', 'environment_2'):
+                if slot in bes_mat.textures:
+                    self._add_overlay_texture(mat, bes_mat.textures[slot], principled, slot, 'ADD',
+                                              reflection=True)
 
         elif isinstance(bes_mat, BESPteroLayer):
             # Store all PteroLayer properties for roundtrip export
@@ -506,13 +533,26 @@ class BESImporter:
 
         elif isinstance(bes_mat, BESStandardMaterial):
             mat['bes_map_flags'] = bes_mat.map_flags
-            mat['bes_material_id'] = bes_mat.material_id
+            # First dword: flags (bit 0 = two-sided)
+            mat['bes_std_flags'] = int(bes_mat.flags)
+            # Slot names follow the game's meaning of the map bits
+            # (structure/overlay/environment_1/environment_2)
+            mat['bes_stdmat_layout'] = 2
             # Store unknown_field as bytes converted to list (Blender can't store raw bytes)
             if bes_mat.unknown_field:
                 mat['bes_unknown_field'] = list(bes_mat.unknown_field)
                 # The field is the start of the 3ds Max material name; DK--,
                 # K--- etc. are the collision (surface sound) materials.
                 _show_collision_code(mat, code_from_field(bes_mat.unknown_field))
+
+            # Two-sided flag and the '#N' alpha tag in the Rendering panel
+            mat['bes_transparency_type'] = int(bes_mat.transparency_type)
+            mat['bes_two_sided'] = bes_mat.two_sided
+            mat['bes_faceted'] = False
+            _show_render_settings(mat, int(bes_mat.transparency_type), bes_mat.two_sided, False)
+            if bes_mat.two_sided:
+                mat.use_backface_culling = False
+            std_alpha = bes_mat.transparency_type != TransparencyType.OPAQUE
 
             # Store all texture information for roundtrip export
             for slot_name, tex in bes_mat.textures.items():
@@ -525,12 +565,19 @@ class BESImporter:
 
             # Load diffuse texture - Standard materials can also have alpha
             if 'diffuse' in bes_mat.textures:
-                self._add_texture_node(mat, bes_mat.textures['diffuse'], principled, 'Base Color', check_alpha=True)
+                self._add_texture_node(mat, bes_mat.textures['diffuse'], principled, 'Base Color',
+                                       needs_alpha=std_alpha, check_alpha=True)
 
-            # Load opacity texture if present
-            if 'opacity' in bes_mat.textures:
-                # For opacity, we need to connect to alpha
-                self._add_opacity_texture(mat, bes_mat.textures['opacity'], principled)
+            # Diffuse #2 (structure / detail) multiplies the diffuse, the
+            # overlay is laid over it, the environment maps are reflections
+            if 'structure' in bes_mat.textures:
+                self._add_overlay_texture(mat, bes_mat.textures['structure'], principled, 'structure', 'MULTIPLY')
+            if 'overlay' in bes_mat.textures:
+                self._add_overlay_texture(mat, bes_mat.textures['overlay'], principled, 'overlay', 'OVERLAY')
+            for slot in ('environment_1', 'environment_2'):
+                if slot in bes_mat.textures:
+                    self._add_overlay_texture(mat, bes_mat.textures[slot], principled, slot, 'ADD',
+                                              reflection=True)
 
         return mat
 
@@ -580,15 +627,19 @@ class BESImporter:
             except Exception as e:
                 print(f"Failed to load texture {tex_path}: {e}")
 
-    def _add_overlay_texture(self, mat, bes_tex, principled, layer_name: str, blend_type: str = 'OVERLAY'):
+    def _add_overlay_texture(self, mat, bes_tex, principled, layer_name: str, blend_type: str = 'OVERLAY',
+                             reflection: bool = False):
         """Add overlay texture using MixRGB node to blend with base color.
 
         Args:
             mat: Blender material
             bes_tex: BES texture
             principled: Principled BSDF node
-            layer_name: Name for the texture node
+            layer_name: Name for the texture node (the layer's slot name, so
+                the exporter can find it)
             blend_type: Blend mode (OVERLAY, MULTIPLY, MIX, etc.)
+            reflection: Environment map: the texture is looked up with the
+                reflection vector (the game's camera-space env texgen)
         """
         nodes = mat.node_tree.nodes
         links = mat.node_tree.links
@@ -612,13 +663,19 @@ class BESImporter:
             existing_tex_nodes = [n for n in nodes if n.type == 'TEX_IMAGE']
             tex_node.location = (-500, -200 * len(existing_tex_nodes))
 
+            if reflection:
+                coord_node = nodes.new('ShaderNodeTexCoord')
+                coord_node.name = f'Coord_{layer_name}'
+                coord_node.location = (-700, -200 * len(existing_tex_nodes))
+                links.new(coord_node.outputs['Reflection'], tex_node.inputs['Vector'])
+
             # Find what's currently connected to Base Color
             base_color_input = principled.inputs['Base Color']
 
             # Create MixRGB node
             mix_node = nodes.new('ShaderNodeMixRGB')
             mix_node.blend_type = blend_type
-            mix_node.inputs['Fac'].default_value = 1.0
+            mix_node.inputs['Fac'].default_value = 0.5 if reflection else 1.0
             mix_node.name = f'Mix_{layer_name}'
             mix_node.label = f'{blend_type} {layer_name}'
             mix_node.location = (-200, -200 * (len(existing_tex_nodes) - 1))
@@ -864,7 +921,19 @@ class BESImporter:
 
         obj = None
 
-        if bes_node.meshes:
+        instance_id = bes_node.instance_id
+        instance_source = self._instance_sources.get(instance_id) if instance_id is not None else None
+
+        if instance_source is not None:
+            # Member of an instance group: all members share one mesh
+            mesh = self._instance_meshes.get(instance_id)
+            if mesh is None:
+                obj = self._create_mesh_object(instance_source, name=bes_node.get_visible_name())
+                self._instance_meshes[instance_id] = obj.data
+            else:
+                obj = bpy.data.objects.new(bes_node.get_visible_name(), mesh)
+                self.context.collection.objects.link(obj)
+        elif bes_node.meshes:
             # Create mesh object
             obj = self._create_mesh_object(bes_node)
         else:
@@ -927,6 +996,15 @@ class BESImporter:
             obj['bes_original_prefix'] = prefix
             obj['bes_source_file'] = self._source_name()
 
+            # Mesh instance ID (0x36): the exporter writes shared meshes as
+            # instances again; the member that carried the geometry keeps it
+            if instance_id is not None:
+                obj['bes_instance_id'] = int(instance_id)
+                obj['bes_instance_source'] = bool(bes_node.meshes)
+            # Node keyframes (0x37, ignored by the game), kept for round trip
+            if bes_node.keyframes_raw is not None:
+                obj['bes_node_keyframes'] = bytes(bes_node.keyframes_raw).hex()
+
             # Store import order for roundtrip export
             obj['bes_import_order'] = self._object_order
             self._object_order += 1
@@ -960,6 +1038,14 @@ class BESImporter:
             # Handle auxiliary objects (!)
             elif obj_type == 'auxiliary':
                 obj['bes_is_auxiliary'] = True
+                obj.hide_viewport = True
+                obj.hide_render = True
+
+            # Custom shadow mesh ($): the game builds the object's shadow from
+            # it (logs.dll FUN_100181c0) and does not draw it
+            elif obj_type == 'shadow':
+                obj['bes_is_shadow'] = True
+                obj.display_type = 'WIRE'
                 obj.hide_viewport = True
                 obj.hide_render = True
 
@@ -1033,15 +1119,18 @@ class BESImporter:
                 mat['bes_uv_layers'] = json.dumps(names)
         return names
 
-    def _create_mesh_object(self, bes_node: BESNode) -> bpy.types.Object:
+    def _create_mesh_object(self, bes_node: BESNode, name: Optional[str] = None) -> bpy.types.Object:
         """Create Blender mesh object from BES node.
 
         Args:
             bes_node: BES node with mesh data
+            name: Object name (default: the node's); an instance member
+                takes its geometry from another node
 
         Returns:
             Created Blender mesh object
         """
+        object_name = name if name is not None else bes_node.get_visible_name()
         # Create mesh data
         mesh = bpy.data.meshes.new(bes_node.get_visible_name())
 
@@ -1125,7 +1214,7 @@ class BESImporter:
         mesh.validate()
 
         # Create object
-        obj = bpy.data.objects.new(bes_node.get_visible_name(), mesh)
+        obj = bpy.data.objects.new(object_name, mesh)
         self.context.collection.objects.link(obj)
 
         return obj

@@ -201,6 +201,11 @@ class BESTexture:
     flags: int = 0
 
     @property
+    def no_mipmap(self) -> bool:
+        """Coordinate word bit 0x10: the game loads the texture without mipmaps."""
+        return bool(self.flags & 0x10)
+
+    @property
     def base_name(self) -> str:
         """Get filename without extension."""
         import os
@@ -221,16 +226,44 @@ class BESStandardMaterial(BESMaterial):
     """3DS Max Standard material (chunk 0x1001)."""
 
     material_type: str = 'standard'
-    material_id: float = 0.0
-    unknown_field: bytes = b'\x00\x00\x00\x00'  # 4 bytes after material_id (e.g. "g_de", "DD--")
+    # First dword: flags, bit 0 = two-sided (logs.dll keeps it as the
+    # material's flag word; the shipped files have 0 or 1)
+    flags: int = 0
+    # 4 bytes: the start of the 3ds Max material name. The game reads the
+    # first two as the collision code ('DK--') and, when the first is '#',
+    # the second as the alpha mode ('#0'..'#4', as PteroMat transparency)
+    unknown_field: bytes = b'\x00\x00\x00\x00'
     map_flags: int = 0
 
-    # Texture maps by slot name
+    # Texture maps by slot name (constants.STDMAT_SLOT_NAMES): diffuse,
+    # structure, overlay, environment_1, environment_2 are drawn; bump,
+    # ambient, specular, specular_level, glossiness, self_illum and opacity
+    # are skipped by the game
     textures: Dict[str, BESTexture] = field(default_factory=dict)
 
-    # Standard material slots (verified from IDA analysis):
-    # diffuse, opacity, bump, ambient, specular, specular_level,
-    # glossiness, self_illum, displacement, filter, reflection
+    @property
+    def two_sided(self) -> bool:
+        return bool(self.flags & 0x01)
+
+    @property
+    def name_tag(self) -> bytes:
+        """The 4-byte name field (same as unknown_field)."""
+        return bytes(self.unknown_field)
+
+    @property
+    def transparency_type(self) -> int:
+        """Alpha mode of the '#N' tag as a PteroMat transparency value
+        (0x3023 '#0' ...), or TransparencyType.OPAQUE."""
+        tag = bytes(self.unknown_field[:2])
+        if len(tag) == 2 and tag[0:1] == b'#':
+            return int.from_bytes(tag, 'little')
+        return TransparencyType.OPAQUE
+
+    @property
+    def material_id(self) -> float:
+        """Old reading of the flags dword as a float (kept for old callers)."""
+        import struct
+        return struct.unpack('<f', struct.pack('<I', self.flags & 0xFFFFFFFF))[0]
 
 
 @dataclass
@@ -537,6 +570,22 @@ class BESNode:
 
     # Collision data (if this node has collision mesh, populated after parsing)
     collision: Optional['BESCollision'] = None
+
+    # Mesh instance ID (chunk 0x36 in MODEL); nodes sharing an ID share the
+    # geometry of the one member that has meshes
+    instance_id: Optional[int] = None
+
+    # Payload of chunk 0x37 in MODEL (node keyframes, ignored by the game),
+    # kept for round trip
+    keyframes_raw: Optional[bytes] = None
+
+    # The node had a MODEL chunk (written back even without meshes)
+    has_model: bool = False
+
+    @property
+    def is_instance(self) -> bool:
+        """A member of an instance group without own geometry."""
+        return self.instance_id is not None and not self.meshes
 
     @property
     def is_hidden(self) -> bool:

@@ -22,6 +22,8 @@ from .constants import (
     VERTEX_BASE_SIZE,
     VERTEX_UV_SIZE,
     TransparencyType,
+    STDMAT_RECORD_ORDER,
+    STDMAT_SLOT_NAMES,
 )
 from .bes_types import (
     BESFile,
@@ -353,39 +355,29 @@ class BESWriter:
         w.write(mat_builder.build())
 
     def _write_standard_material_to_builder(self, w: BinaryWriter, mat: BESStandardMaterial):
-        """Write standard material."""
+        """Write standard material.
+
+        Layout per logs.dll FUN_10008dc0: flags (bit 0 = two-sided), the
+        4-byte name field, map flags, then the texture records in the order
+        the game reads them (STDMAT_RECORD_ORDER).
+        """
         mat_builder = ChunkBuilder(ChunkType.STANDARD_MATERIAL)
         mw = mat_builder.writer
 
-        # Flag to slot name mapping (verified from IDA analysis)
-        slot_names = {
-            0x001: 'diffuse',       # Slot 1
-            0x002: 'opacity',       # Slot 11
-            0x004: 'bump',          # Slot 8
-            0x008: 'ambient',       # Slot 0
-            0x010: 'specular',      # Slot 2
-            0x020: 'specular_level',# Slot 3
-            0x040: 'glossiness',    # Slot 4
-            0x080: 'self_illum',    # Slot 5
-            0x200: 'displacement',  # Slot 7
-            0x400: 'filter',        # Slot 9
-            0x800: 'reflection',    # Slot 10
-        }
-
         # Recalculate map_flags to only include flags for textures we actually have
         actual_map_flags = 0
-        for flag, slot in slot_names.items():
+        for flag, slot in STDMAT_SLOT_NAMES.items():
             if slot in mat.textures:
                 actual_map_flags |= flag
 
-        mw.write_float(mat.material_id)
-        mw.write(mat.unknown_field if mat.unknown_field else b'\x00\x00\x00\x00')  # 4 bytes
+        mw.write_uint32(int(mat.flags) & 0xFFFFFFFF)
+        mw.write(bytes(mat.unknown_field[:4]).ljust(4, b'\x00') if mat.unknown_field else b'\x00\x00\x00\x00')
         mw.write_uint32(actual_map_flags)
 
-        # Write textures in flag order (only for flags that are set)
-        for flag in [0x001, 0x002, 0x004, 0x008, 0x010, 0x020, 0x040, 0x080, 0x200, 0x400, 0x800]:
+        # Write textures in the game's record order (only for flags that are set)
+        for flag in STDMAT_RECORD_ORDER:
             if actual_map_flags & flag:
-                slot = slot_names.get(flag)
+                slot = STDMAT_SLOT_NAMES.get(flag)
                 if slot and slot in mat.textures:
                     tex = mat.textures[slot]
 
@@ -579,22 +571,25 @@ class BESWriter:
         nw.write_uint32(len(node.name) + 1)
         nw.write_cstring(node.name)
 
-        # Write meshes as model (MODEL contains TRANSFORM, PROPERTIES, and MESH chunks)
-        if node.meshes:
+        # Write meshes as model (MODEL contains TRANSFORM, PROPERTIES, and MESH
+        # chunks). Instance members without own geometry keep a MODEL with no
+        # meshes, as the game's files have them: the 0x36 ID sits inside it.
+        has_model = bool(node.meshes) or node.instance_id is not None or node.has_model
+        if has_model:
             self._write_model_to_builder(nw, node)
 
         # Write collision data if present (at OBJECT level, after MODEL)
         if node.collision:
             self._write_collision_to_builder(nw, node.collision)
 
-        # Write properties at OBJECT level ONLY for helper objects (no meshes)
+        # Write properties at OBJECT level ONLY for helper objects (no model)
         # For mesh objects, PROPERTIES is written inside MODEL chunk
-        if node.properties is not None and not node.meshes:
+        if node.properties is not None and not has_model:
             self._write_properties_to_builder(nw, node.properties)
 
-        # Write transform at OBJECT level ONLY for helper objects (no meshes)
+        # Write transform at OBJECT level ONLY for helper objects (no model)
         # For mesh objects, TRANSFORM is written inside MODEL chunk
-        if node.transform and not node.meshes:
+        if node.transform and not has_model:
             self._write_transform_to_builder(nw, node.transform)
 
         # Write bounding box ONLY for nodes WITHOUT mesh (helper objects)
@@ -613,7 +608,8 @@ class BESWriter:
         """Write model container with meshes.
 
         Original BES files have TRANSFORM and PROPERTIES INSIDE MODEL chunk,
-        in order: mesh_count, TRANSFORM, PROPERTIES, then MESH chunks.
+        in order: mesh_count, TRANSFORM, [0x37 keyframes], PROPERTIES,
+        [0x36 instance ID], then MESH chunks.
         """
         model_builder = ChunkBuilder(ChunkType.MODEL)
         mw = model_builder.writer
@@ -624,10 +620,20 @@ class BESWriter:
         if node.transform:
             self._write_transform_to_builder(mw, node.transform)
 
+        # Node keyframes (ignored by the game), kept from the imported file
+        if node.keyframes_raw is not None:
+            mw.write_chunk_header(ChunkType.NODE_KEYFRAMES, len(node.keyframes_raw) + 8)
+            mw.write(bytes(node.keyframes_raw))
+
         # Write PROPERTIES inside MODEL (for mesh objects)
         # Note: Write even if raw_text is empty - original files have empty PROPERTIES chunks
         if node.properties is not None:
             self._write_properties_to_builder(mw, node.properties)
+
+        # Mesh instance ID (before the meshes, as in the game's files)
+        if node.instance_id is not None:
+            mw.write_chunk_header(ChunkType.MESH_INSTANCE, 4 + 8)
+            mw.write_uint32(node.instance_id)
 
         # Write MESH chunks
         for mesh in node.meshes:

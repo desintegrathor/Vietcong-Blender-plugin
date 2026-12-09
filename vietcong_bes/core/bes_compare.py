@@ -202,8 +202,11 @@ def compare_standard_material(a: BESStandardMaterial, b: BESStandardMaterial) ->
     """Compare standard materials."""
     result = CompareResult()
 
-    if not floats_equal(a.material_id, b.material_id):
-        result.add_diff("material_id", f"{a.material_id} != {b.material_id}")
+    if a.flags != b.flags:
+        result.add_diff("flags", f"0x{a.flags:X} != 0x{b.flags:X}")
+
+    if bytes(a.unknown_field) != bytes(b.unknown_field):
+        result.add_diff("name_field", f"{bytes(a.unknown_field)!r} != {bytes(b.unknown_field)!r}")
 
     if a.map_flags != b.map_flags:
         result.add_diff("map_flags", f"0x{a.map_flags:X} != 0x{b.map_flags:X}")
@@ -429,6 +432,13 @@ def compare_nodes(a: Optional[BESNode], b: Optional[BESNode]) -> CompareResult:
 
     # Compare properties
     result.merge(compare_properties(a.properties, b.properties), "properties")
+
+    # Instance membership (0x36): IDs may be renumbered, but a member keeps
+    # being one, and a member without geometry stays without geometry
+    if (a.instance_id is None) != (b.instance_id is None):
+        result.add_diff("instance_id", f"{a.instance_id} != {b.instance_id}")
+    if a.keyframes_raw != b.keyframes_raw:
+        result.add_diff("keyframes_raw (0x37)", f"{a.keyframes_raw!r} != {b.keyframes_raw!r}")
 
     # Compare meshes - use set-based comparison to tolerate reordering
     # Blender may reorder meshes based on material slot order
