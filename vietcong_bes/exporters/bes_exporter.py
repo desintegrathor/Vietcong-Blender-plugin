@@ -49,6 +49,7 @@ from ..core.constants import (
     BES_VERSION_8,
     EXPORTER_BLENDER,
     TransparencyType,
+    TRANSPARENCY_UI_VALUES,
     NO_MATERIAL,
     COLLISION_PREFIXES,
     SPECIAL_PREFIXES,
@@ -78,6 +79,63 @@ def _panel_collision_code(mat) -> Optional[str]:
     if imported is not None:
         return ui if ui != imported else None
     return ui if is_code_set(ui) else None
+
+
+def _panel_value(mat, attr: str):
+    """Value of a BES material panel property, or None if it is unavailable."""
+    props = getattr(mat, 'bes', None)
+    if props is None:
+        return None
+    try:
+        return getattr(props, attr)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _material_render_settings(mat) -> tuple:
+    """(transparency_type, two_sided, faceted) for an exported material.
+
+    The Rendering panel wins when the user set it: for an imported material
+    when it differs from the value shown at import, for a material made in
+    Blender when it is not the default. Otherwise the stored custom properties
+    (or the Blender fallbacks) are written, so imported files roundtrip.
+    """
+    transparency = int(mat.get('bes_transparency_type', TransparencyType.OPAQUE))
+    two_sided = bool(mat.get('bes_two_sided', not mat.use_backface_culling))
+    faceted = bool(mat.get('bes_faceted', False))
+
+    imported = mat.get('bes_render_ui_imported')  # [transparency, two_sided, faceted]
+    ui_transparency = _panel_value(mat, 'transparency_type')
+    ui_two_sided = _panel_value(mat, 'two_sided')
+    ui_faceted = _panel_value(mat, 'faceted')
+
+    if ui_transparency is not None:
+        try:
+            ui_value = int(TRANSPARENCY_UI_VALUES[int(ui_transparency)])
+        except (ValueError, IndexError):
+            ui_value = None
+        if ui_value is not None:
+            if imported is not None:
+                if ui_transparency != imported[0]:
+                    transparency = ui_value
+            elif ui_value != TransparencyType.OPAQUE:
+                transparency = ui_value
+
+    if ui_two_sided is not None:
+        if imported is not None:
+            if bool(ui_two_sided) != bool(imported[1]):
+                two_sided = bool(ui_two_sided)
+        elif ui_two_sided:
+            two_sided = True
+
+    if ui_faceted is not None:
+        if imported is not None:
+            if bool(ui_faceted) != bool(imported[2]):
+                faceted = bool(ui_faceted)
+        elif ui_faceted:
+            faceted = True
+
+    return transparency, two_sided, faceted
 
 
 def export_bes(context, filepath: str, **options) -> set:
@@ -240,6 +298,7 @@ class BESExporter:
         # Check if this was originally a BES material
         mat_type = mat.get('bes_material_type', 'pteromat')
         ui_code = _panel_collision_code(mat)
+        transparency, two_sided, faceted = _material_render_settings(mat)
 
         if mat_type == 'pterolayer':
             surface = mat.get('bes_surface', '')
@@ -251,9 +310,9 @@ class BESExporter:
                 index=len(self._materials),
                 surface=surface,
                 raw_chunk=bytes.fromhex(raw_hex) if raw_hex else b'',
-                two_sided=mat.get('bes_two_sided', not mat.use_backface_culling),
-                faceted=mat.get('bes_faceted', False),
-                transparency_type=mat.get('bes_transparency_type', TransparencyType.OPAQUE),
+                two_sided=two_sided,
+                faceted=faceted,
+                transparency_type=transparency,
                 grow_type=mat.get('bes_grow_type', ''),
                 grass_type=mat.get('bes_grass_type', ''),
                 shader_type=mat.get('bes_shader_type', ''),
@@ -267,11 +326,11 @@ class BESExporter:
             bes_mat = BESPteroMat(
                 name=mat.name,
                 index=len(self._materials),
-                two_sided=mat.get('bes_two_sided', not mat.use_backface_culling),
-                faceted=mat.get('bes_faceted', False),
+                two_sided=two_sided,
+                faceted=faceted,
                 collision_material=collision,
                 surface=mat.get('bes_surface', ''),
-                transparency_type=mat.get('bes_transparency_type', TransparencyType.OPAQUE),
+                transparency_type=transparency,
                 grow_type=mat.get('bes_grow_type', ''),
                 grass_type=mat.get('bes_grass_type', ''),
             )

@@ -400,6 +400,33 @@ class BESWriter:
 
         w.write(mat_builder.build())
 
+    @staticmethod
+    def _patch_pterolayer_render(raw: bytearray, mat: BESPteroLayer) -> None:
+        """Apply two-sided / faceted / transparency to a kept PteroLayer chunk.
+
+        Layout: flags(4) surface(4) veg(4) shader_type(len+str)
+        shader_filename(len+str) transparency(4). The transparency field is
+        only changed when the original value there is a known transparency
+        type, so a chunk whose layout does not match (and whose fields were
+        therefore not parsed on import) stays untouched.
+        """
+        import struct
+        pos = 12
+        for _ in range(2):  # shader type, shader filename
+            if pos + 4 > len(raw):
+                return
+            pos += 4 + struct.unpack_from('<I', raw, pos)[0]
+        if pos + 4 > len(raw):
+            return
+        known = {int(t) for t in TransparencyType}
+        if struct.unpack_from('<I', raw, pos)[0] not in known:
+            return
+        if int(mat.transparency_type) in known:
+            struct.pack_into('<I', raw, pos, int(mat.transparency_type))
+        flags = struct.unpack_from('<I', raw, 0)[0]
+        flags = (flags & ~0x05) | (0x01 if mat.two_sided else 0) | (0x04 if mat.faceted else 0)
+        struct.pack_into('<I', raw, 0, flags)
+
     def _write_pterolayer_to_builder(self, w: BinaryWriter, mat: BESPteroLayer):
         """Write PteroLayer material (chunk 0x1004).
 
@@ -417,6 +444,7 @@ class BESWriter:
                 original = bytes(raw[4:8])
                 if original.split(b'\x00')[0].decode('latin-1') != (mat.surface or ''):
                     raw[4:8] = (mat.surface or '').encode('latin-1')[:4].ljust(4, b'\x00')
+                self._patch_pterolayer_render(raw, mat)
             mw.write(bytes(raw))
             w.write(mat_builder.build())
             return

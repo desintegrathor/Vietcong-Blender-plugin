@@ -270,6 +270,18 @@ class TransparencyType(IntEnum):
     TRANSLUCENT_4 = 0x3423  # #4 - translucent, add with background, no_zbufwrite, sort
 
 
+# Material panel transparency choice ('0'..'5') -> chunk value, in the order of
+# the BesExport.dlu list (None, #0 .. #4).
+TRANSPARENCY_UI_VALUES = (
+    TransparencyType.OPAQUE,
+    TransparencyType.TRANSPARENT_0,
+    TransparencyType.TRANSPARENT_1,
+    TransparencyType.TRANSLUCENT_2,
+    TransparencyType.TRANSPARENT_3,
+    TransparencyType.TRANSLUCENT_4,
+)
+
+
 TRANSPARENCY_NAMES = {
     TransparencyType.OPAQUE: "Opaque",
     TransparencyType.TRANSPARENT_0: "#0 - Transparent (zbuf, sort)",

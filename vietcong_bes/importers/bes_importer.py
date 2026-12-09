@@ -33,6 +33,7 @@ from ..core.constants import (
     SPECIAL_PREFIXES,
     ALL_PREFIXES,
     NodeType,
+    TRANSPARENCY_UI_VALUES,
 )
 from ..utils.math_utils import bes_to_blender_uv, bes_to_blender_coords
 from ..properties import parse_user_properties, apply_properties_to_object
@@ -56,6 +57,30 @@ def _show_collision_code(mat, code: str) -> None:
             return
         except (TypeError, ValueError):
             continue
+
+
+def _show_render_settings(mat, transparency_type: int, two_sided: bool, faceted: bool) -> None:
+    """Show imported transparency / two-sided / faceted in the Rendering panel.
+
+    Like the collision code, the stored custom properties stay the source for
+    roundtrip export; the panel only overrides them once the user changes it.
+    A transparency value the panel list does not know is left as '- None -'
+    and keeps being exported from the custom property.
+    """
+    props = getattr(mat, 'bes', None)
+    if props is None:
+        return
+    try:
+        ui_index = TRANSPARENCY_UI_VALUES.index(transparency_type)
+    except ValueError:
+        ui_index = 0
+    try:
+        props.transparency_type = str(ui_index)
+        props.two_sided = bool(two_sided)
+        props.faceted = bool(faceted)
+    except (AttributeError, TypeError, ValueError):
+        return
+    mat['bes_render_ui_imported'] = [props.transparency_type, int(props.two_sided), int(props.faceted)]
 
 
 def is_collision_object(name: str) -> bool:
@@ -280,6 +305,7 @@ class BESImporter:
             mat['bes_transparency_type'] = bes_mat.transparency_type
             mat['bes_two_sided'] = bes_mat.two_sided
             mat['bes_faceted'] = bes_mat.faceted
+            _show_render_settings(mat, bes_mat.transparency_type, bes_mat.two_sided, bes_mat.faceted)
             mat['bes_grow_type'] = bes_mat.grow_type
             mat['bes_grass_type'] = bes_mat.grass_type
 
@@ -371,6 +397,7 @@ class BESImporter:
             mat['bes_transparency_type'] = bes_mat.transparency_type
             mat['bes_two_sided'] = bes_mat.two_sided
             mat['bes_faceted'] = bes_mat.faceted
+            _show_render_settings(mat, bes_mat.transparency_type, bes_mat.two_sided, bes_mat.faceted)
             mat['bes_grow_type'] = bes_mat.grow_type
             mat['bes_grass_type'] = bes_mat.grass_type
             mat['bes_shader_type'] = bes_mat.shader_type

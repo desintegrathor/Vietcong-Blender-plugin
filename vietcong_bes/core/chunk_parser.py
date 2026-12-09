@@ -813,6 +813,17 @@ class ChunkParser:
                 index=self._current_material_index,
                 surface=raw_chunk[4:8].split(b'\x00')[0].decode('latin-1'),
             )
+            if len(raw_chunk) >= 4:
+                mat.two_sided = bool(raw_chunk[0] & 0x01)
+                mat.faceted = bool(raw_chunk[0] & 0x04)
+            # Keep the transparency the chunk has, so export does not reset it.
+            pos = 12
+            for _ in range(2):
+                if pos + 4 > len(raw_chunk):
+                    break
+                pos += 4 + struct.unpack_from('<I', raw_chunk, pos)[0]
+            if pos + 4 <= len(raw_chunk):
+                mat.transparency_type = struct.unpack_from('<I', raw_chunk, pos)[0]
             self._current_material_index += 1
         mat.raw_chunk = raw_chunk
         return mat
