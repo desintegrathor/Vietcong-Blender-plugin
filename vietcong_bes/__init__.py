@@ -16,7 +16,7 @@ Features:
 bl_info = {
     "name": "Vietcong BES Format",
     "author": "Vietcong Blender Tools Contributors",
-    "version": (1, 2, 1),
+    "version": (1, 3, 0),
     "blender": (4, 0, 0),
     "location": "File > Import/Export > Vietcong BES (.bes)",
     "description": "Import and Export Vietcong BES model files",
@@ -36,6 +36,7 @@ from . import exporters
 from . import ui
 from . import materials
 from . import utils
+from . import lightmap
 
 
 class BESAddonPreferences(bpy.types.AddonPreferences):
@@ -115,6 +116,7 @@ def register():
 
     # Register UI
     ui.register()
+    lightmap.register()
 
     # Add menu entries
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
@@ -130,6 +132,7 @@ def unregister():
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
 
     # Unregister in reverse order
+    lightmap.unregister()
     ui.unregister()
     exporters.unregister()
     importers.unregister()

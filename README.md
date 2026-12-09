@@ -36,6 +36,7 @@ This plugin works together with [Mesh Enhance Tools (MET)](https://github.com/er
 
 - **Original plugin**: [desintegrathor](https://github.com/desintegrathor/Vietcong-Blender-plugin) — initial BES import/export implementation
 - **Fork maintainer**: [Erik Blasko](https://github.com/erik-blasko) — extended features, Blender 5.x compatibility, STG/STO support, export, materials
+- **Anna** — STGI animations, bind-pose rotations, lightmap baking and lightmap/multi/overlay material export
 - **Vietcong game**: Ptero-Engine-II by Pterodon / Illusion Softworks (2003)
 
 ## License

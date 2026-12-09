@@ -60,12 +60,17 @@ class EXPORT_OT_bes(bpy.types.Operator, ExportHelper):
                 self.report({'WARNING'}, f"Exporting with {len(result.warnings)} warnings")
 
         from .bes_exporter import export_bes
-        return export_bes(
+        warnings = []
+        status = export_bes(
             context,
             self.filepath,
             export_selected=self.export_selected,
             generate_preview=self.generate_preview,
+            warnings=warnings,
         )
+        for message in warnings:
+            self.report({'WARNING'}, message)
+        return status
 
 
 class EXPORT_OT_stg(bpy.types.Operator, ExportHelper):

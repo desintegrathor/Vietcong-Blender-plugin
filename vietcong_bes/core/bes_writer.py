@@ -10,7 +10,7 @@ High-level writer for BES files that handles header, preview, and chunk writing.
 from typing import Optional, List
 from ..utils.binary_utils import BinaryWriter, ChunkBuilder
 from .bes_reader import BESReader
-from .surface_codes import pteromat_bytes
+from .surface_codes import NO_CODE, pteromat_bytes
 from .constants import (
     BES_MAGIC,
     BES_VERSION_8,
@@ -74,9 +74,11 @@ class BESWriter:
         self._write_header(bes_file.header)
 
         # Write preview image (12288 bytes, 64x64 BGR at offset 16). Versions
-        # 0004/0005 (character models) have none, matching BESReader.
+        # 0004/0005 (character models) normally have none, matching
+        # BESReader; some do, and the parser then keeps it in
+        # bes_file.preview, so it is written back.
         version = bes_file.header.version if bes_file.header else None
-        if version not in BESReader.VERSIONS_WITHOUT_PREVIEW:
+        if version not in BESReader.VERSIONS_WITHOUT_PREVIEW or bes_file.preview is not None:
             self._write_preview(bes_file.preview)
 
         # Write INFO chunk at top-level (before OBJECT)
@@ -291,10 +293,18 @@ class BESWriter:
 
         mw.write_uint32(mat.texture_flags)
 
-        # Collision material (2 chars + 2 zeros). Missing characters are NUL:
-        # a space-padded code resolves to the default collision material,
-        # which has no surface sounds.
-        mw.write(pteromat_bytes(mat.collision_material or ''))
+        # Collision material (2 chars + 2 zeros). A code's missing character
+        # is NUL: a space-padded code resolves to the default collision
+        # material, which has no surface sounds. The game (logs.dll BES
+        # loader) compares only the first 2 bytes and treats only exactly
+        # '- ' as "no collision": any other value, a zero field included,
+        # makes the object solid. So no code is written as '- '; an empty
+        # string (a zero field read from an imported file) is kept as zeros
+        # so imported files roundtrip.
+        code = mat.collision_material
+        if code is None:
+            code = NO_CODE
+        mw.write(pteromat_bytes(code) if code else b'\x00\x00\x00\x00')
 
         mw.write_uint32(mat.transparency_type)
 

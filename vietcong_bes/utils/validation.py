@@ -41,10 +41,15 @@ VALID_PREFIXES = {
     '>': 'LOD parent',
 }
 
-# Maximum limits for BES format
+# Limits. The exporter writes one BES mesh per material of an object, and
+# vertices are duplicated where a vertex has different UVs on different faces,
+# so the vertex/face limits apply per material of each object, counted the
+# way the exporter splits them - not to the whole Blender object.
 MAX_VERTICES_PER_MESH = 65535
 MAX_FACES_PER_MESH = 65535
-MAX_MATERIALS = 256
+# Not a format limit (material indices are 32-bit); a scene above it only
+# gets a warning
+MANY_MATERIALS = 256
 MAX_NAME_LENGTH = 64
 
 
@@ -87,28 +92,25 @@ def validate_mesh(obj: bpy.types.Object, result: ValidationResult) -> None:
     mesh = obj.data
     name = obj.name
 
-    # Check for empty mesh
-    if len(mesh.vertices) == 0:
-        result.errors.append(f"'{name}': Mesh has no vertices")
+    # An empty mesh is written as a node without geometry (helpers such as
+    # an empty ^K object do that in game files)
+    if len(mesh.vertices) == 0 or len(mesh.polygons) == 0:
+        result.warnings.append(f"'{name}': Mesh has no faces (written as a node without geometry)")
         return
 
-    if len(mesh.polygons) == 0:
-        result.errors.append(f"'{name}': Mesh has no faces")
-        return
-
-    # Check vertex limits
-    vert_count = len(mesh.vertices)
-    if vert_count > MAX_VERTICES_PER_MESH:
-        result.errors.append(
-            f"'{name}': Too many vertices ({vert_count}), max is {MAX_VERTICES_PER_MESH}"
-        )
-
-    # Check face limits
-    face_count = len(mesh.polygons)
-    if face_count > MAX_FACES_PER_MESH:
-        result.errors.append(
-            f"'{name}': Too many faces ({face_count}), max is {MAX_FACES_PER_MESH}"
-        )
+    # Per-material vertex/face counts as the exporter writes them
+    for mat_index, (vert_count, face_count) in sorted(_mesh_counts_per_material(mesh).items()):
+        label = _material_label(mesh, mat_index)
+        if vert_count > MAX_VERTICES_PER_MESH:
+            result.errors.append(
+                f"'{name}' ({label}): Too many vertices ({vert_count}) in one mesh, "
+                f"max is {MAX_VERTICES_PER_MESH} per material"
+            )
+        if face_count > MAX_FACES_PER_MESH:
+            result.errors.append(
+                f"'{name}' ({label}): Too many triangles ({face_count}) in one mesh, "
+                f"max is {MAX_FACES_PER_MESH} per material"
+            )
 
     # Check for NaN/Inf in vertex positions
     for i, vert in enumerate(mesh.vertices):
@@ -140,6 +142,34 @@ def validate_mesh(obj: bpy.types.Object, result: ValidationResult) -> None:
     loose_count = len(mesh.vertices) - len(used_verts)
     if loose_count > 0:
         result.warnings.append(f"'{name}': Has {loose_count} loose vertices")
+
+
+def _mesh_counts_per_material(mesh) -> dict:
+    """{material slot index: (vertices, triangles)} of the BES meshes the
+    exporter writes for this mesh: one per material, a vertex counted once
+    per distinct UV it has on that material's faces."""
+    mesh.calc_loop_triangles()
+    uv_layer = mesh.uv_layers.active
+    uv_data = uv_layer.data if uv_layer is not None else None
+    keys = {}
+    tris = {}
+    for tri in mesh.loop_triangles:
+        index = tri.material_index
+        tris[index] = tris.get(index, 0) + 1
+        seen = keys.setdefault(index, set())
+        for vert, loop in zip(tri.vertices, tri.loops):
+            if uv_data is not None:
+                uv = uv_data[loop].uv
+                seen.add((vert, round(uv[0], 6), round(uv[1], 6)))
+            else:
+                seen.add((vert,))
+    return {index: (len(keys[index]), tris[index]) for index in tris}
+
+
+def _material_label(mesh, index: int) -> str:
+    if index < len(mesh.materials) and mesh.materials[index] is not None:
+        return f"material '{mesh.materials[index].name}'"
+    return f"material slot {index}"
 
 
 def validate_object_name(obj: bpy.types.Object, result: ValidationResult) -> None:
@@ -217,18 +247,21 @@ def validate_material(mat: bpy.types.Material, result: ValidationResult) -> None
     check_color("Ambient", bes.ambient_color)
     check_color("Specular", bes.specular_color)
 
-    # Check texture files if pteromat
-    if bes.material_type == 'pteromat':
+    # Check texture files of PteroMat materials (the names the exporter writes)
+    if getattr(bes, 'material_type', 'pteromat') == 'pteromat':
         from .texture_utils import texture_exists
+        import json
 
-        texture_props = [
-            'tex_diffuse_1', 'tex_diffuse_2', 'tex_diffuse_3',
-            'tex_environment_1', 'tex_environment_2',
-            'tex_lightmap', 'tex_overlay_multi'
-        ]
+        texture_names = []
+        try:
+            texture_names.extend(json.loads(mat.get('bes_texture_names', '{}')).values())
+        except (ValueError, TypeError):
+            pass
+        for key in ('bes_lightmap', 'bes_multi', 'bes_overlay'):
+            if mat.get(key):
+                texture_names.append(mat[key])
 
-        for prop_name in texture_props:
-            tex_name = getattr(bes, prop_name, '')
+        for tex_name in texture_names:
             if tex_name and not texture_exists(tex_name):
                 result.warnings.append(
                     f"Material '{name}': Texture '{tex_name}' not found in game directory"
@@ -326,10 +359,10 @@ def validate_bes_export(context) -> ValidationResult:
     result.info.append(f"Total faces: {total_faces}")
     result.info.append(f"Materials: {len(materials)}")
 
-    # Check material limit
-    if len(materials) > MAX_MATERIALS:
-        result.errors.append(
-            f"Too many materials ({len(materials)}), max is {MAX_MATERIALS}"
+    # Many materials: allowed by the format, but worth a note
+    if len(materials) > MANY_MATERIALS:
+        result.warnings.append(
+            f"Many materials ({len(materials)}); each one is a separate mesh per object"
         )
 
     # Validate each object

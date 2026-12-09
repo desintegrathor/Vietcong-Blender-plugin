@@ -404,6 +404,10 @@ def compare_textures(a: dict, b: dict) -> CompareResult:
         if tex_a.v_mirror != tex_b.v_mirror:
             result.add_diff(f"[{key}].v_mirror", f"{tex_a.v_mirror} != {tex_b.v_mirror}")
 
+        # Whole coord word (map type, tiling, mirroring, no-mipmap and any other bits)
+        if tex_a.flags != tex_b.flags:
+            result.add_diff(f"[{key}].flags", f"0x{tex_a.flags:X} != 0x{tex_b.flags:X}")
+
     return result
 
 

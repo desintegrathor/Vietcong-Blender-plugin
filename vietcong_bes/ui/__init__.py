@@ -14,6 +14,7 @@ from bpy.props import (
     FloatVectorProperty, EnumProperty, PointerProperty
 )
 
+from ..core.constants import TRANSPARENCY_UI_VALUES
 from ..materials.collision_materials import (
     COLLISION_MATERIALS, COLLISION_CATEGORIES,
     get_collision_material_name, get_collision_material_items
@@ -24,9 +25,8 @@ from ..materials.collision_materials import (
 # Property Groups
 # ═══════════════════════════════════════════════════════════════════════════════
 
-# Generate collision material enum items
-def _get_collision_enum_items(self, context):
-    """Generate collision material enum items dynamically."""
+def _build_collision_enum_items():
+    """Build the collision material enum items."""
     items = [('- ', '- None -', 'No collision material', 0)]
     idx = 1
     for category, codes in COLLISION_CATEGORIES.items():
@@ -44,6 +44,11 @@ def _get_collision_enum_items(self, context):
     return items
 
 
+# Built once: the codes never change (a static list also avoids the
+# dynamic-enum string lifetime problem)
+COLLISION_ENUM_ITEMS = _build_collision_enum_items()
+
+
 # Transparency type enum
 TRANSPARENCY_ITEMS = [
     ('0', '- None - (opaque)', 'Fully opaque material'),
@@ -55,6 +60,73 @@ TRANSPARENCY_ITEMS = [
 ]
 
 
+# Collision code, transparency, two-sided and faceted are plain panel
+# properties: the importer shows the file's values in them and records what it
+# showed ('bes_collision_ui_imported', 'bes_render_ui_imported'); the exporter
+# writes the stored file values until the user changes the panel. So unknown
+# transparency values and non-standard collision bytes survive a roundtrip.
+#
+# The properties below are bound to the material's custom properties instead
+# (the importer stores them, the exporter reads them), so the panel shows an
+# imported material's values and edits are exported.
+
+def _material_prop(key, default):
+    """get/set for a property backed by the material's custom property `key`."""
+    def get(self):
+        try:
+            return type(default)(self.id_data.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def set(self, value):
+        self.id_data[key] = value
+
+    return {'get': get, 'set': set}
+
+
+def _material_color(key, default):
+    """get/set for an RGB colour stored in the material's custom property `key`."""
+    def get(self):
+        try:
+            return tuple(self.id_data.get(key, default))[:3]
+        except TypeError:
+            return default
+
+    def set(self, value):
+        self.id_data[key] = list(value)
+
+    return {'get': get, 'set': set}
+
+
+_MATERIAL_TYPE_VALUES = {'standard': 0, 'pteromat': 1, 'pterolayer': 2}
+
+
+def _get_material_type(self):
+    # The exporter writes a PteroMat by default, an imported PteroLayer as a
+    # PteroLayer, and 'standard' as a Standard material
+    return _MATERIAL_TYPE_VALUES.get(self.id_data.get('bes_material_type', 'pteromat'), 1)
+
+
+def _set_material_type(self, value):
+    self.id_data['bes_material_type'] = {v: k for k, v in _MATERIAL_TYPE_VALUES.items()}.get(value, 'pteromat')
+
+
+def _get_diffuse_color(self):
+    mat = self.id_data
+    if 'bes_mat_diffuse' in mat:
+        return tuple(mat['bes_mat_diffuse'])[:3]
+    # Without a stored colour the exporter uses the Principled BSDF's Base Color
+    if mat.node_tree:
+        for node in mat.node_tree.nodes:
+            if node.type == 'BSDF_PRINCIPLED' and 'Base Color' in node.inputs:
+                return tuple(node.inputs['Base Color'].default_value)[:3]
+    return (0.8, 0.8, 0.8)
+
+
+def _set_diffuse_color(self, value):
+    self.id_data['bes_mat_diffuse'] = list(value)
+
+
 class BESMaterialProperties(bpy.types.PropertyGroup):
     """BES-specific material properties."""
 
@@ -62,16 +134,18 @@ class BESMaterialProperties(bpy.types.PropertyGroup):
         name="Type",
         description="BES material type",
         items=[
-            ('standard', 'Standard', 'Standard 3DS Max material'),
-            ('pteromat', 'PteroMat', 'Ptero-Engine material with game-specific properties'),
+            ('standard', 'Standard', 'Standard 3DS Max material', 0),
+            ('pteromat', 'PteroMat', 'Ptero-Engine material with game-specific properties', 1),
+            ('pterolayer', 'PteroLayer', 'Imported PteroLayer material, written back as imported', 2),
         ],
-        default='pteromat'
+        get=_get_material_type,
+        set=_set_material_type,
     )
 
     collision_material: EnumProperty(
         name="Collision Material",
         description="Surface type for physics and sound effects",
-        items=_get_collision_enum_items,
+        items=COLLISION_ENUM_ITEMS,
     )
 
     transparency_type: EnumProperty(
@@ -93,14 +167,15 @@ class BESMaterialProperties(bpy.types.PropertyGroup):
         default=False
     )
 
-    # Colors
+    # Colors (only the PteroLayer and Standard chunks have colour fields)
     diffuse_color: FloatVectorProperty(
         name="Diffuse",
         description="Diffuse color",
         subtype='COLOR',
         size=3,
         min=0.0, max=1.0,
-        default=(0.8, 0.8, 0.8)
+        get=_get_diffuse_color,
+        set=_set_diffuse_color,
     )
 
     ambient_color: FloatVectorProperty(
@@ -109,7 +184,7 @@ class BESMaterialProperties(bpy.types.PropertyGroup):
         subtype='COLOR',
         size=3,
         min=0.0, max=1.0,
-        default=(0.2, 0.2, 0.2)
+        **_material_color('bes_mat_ambient', (0.2, 0.2, 0.2)),
     )
 
     specular_color: FloatVectorProperty(
@@ -118,21 +193,21 @@ class BESMaterialProperties(bpy.types.PropertyGroup):
         subtype='COLOR',
         size=3,
         min=0.0, max=1.0,
-        default=(0.9, 0.9, 0.9)
+        **_material_color('bes_mat_specular', (1.0, 1.0, 1.0)),
     )
 
     opacity: IntProperty(
         name="Opacity",
         description="Material opacity (0-100)",
         min=0, max=100,
-        default=100
+        **_material_prop('bes_mat_opacity', 100),
     )
 
     glossiness: IntProperty(
         name="Glossiness",
         description="Specular glossiness (0-100)",
         min=0, max=100,
-        default=25
+        **_material_prop('bes_mat_glossiness', 0),
     )
 
     # Vegetation
@@ -140,257 +215,45 @@ class BESMaterialProperties(bpy.types.PropertyGroup):
         name="Grass Type",
         description="Vegetation grass type code",
         maxlen=2,
-        default=""
+        **_material_prop('bes_grass_type', ''),
     )
 
     grow_type: StringProperty(
         name="Grow Type",
         description="Vegetation grow type code",
         maxlen=2,
-        default=""
+        **_material_prop('bes_grow_type', ''),
     )
 
-    # ═══════════════════════════════════════════════════════════════════════════
-    # Texture Slots (8 PteroMat texture slots)
-    # ═══════════════════════════════════════════════════════════════════════════
-
-    tex_diffuse_1: StringProperty(
-        name="Diffuse 1",
-        description="Primary diffuse texture",
-        default=""
+    # LightMap: the PteroMat's baked-light slot
+    lightmap: StringProperty(
+        name="LightMap",
+        description="File name of a baked light texture laid over the textures (e.g. lm_room.bmp). Empty: "
+                    "no lightmap set in Blender (an imported material keeps its own). Its faces use the UV "
+                    "map named below",
+        **_material_prop('bes_lightmap', ''),
     )
 
-    tex_diffuse_1_u_tile: BoolProperty(
-        name="U Tile",
-        description="Tile texture in U direction",
-        default=True
+    lightmap_engine_lights: BoolProperty(
+        name="Apply Engine Lights",
+        description="Write the slot 'LightMap Engine Lights', which the game draws multiplied with its own "
+                    "vertex light. Off writes plain 'LightMap', which the game reads but does not draw",
+        **_material_prop('bes_lightmap_engine_lights', True),
     )
 
-    tex_diffuse_1_v_tile: BoolProperty(
-        name="V Tile",
-        description="Tile texture in V direction",
-        default=True
+    lightmap_uv: StringProperty(
+        name="LightMap UV",
+        description="UV map the lightmap is laid out in (the textures keep the main one)",
+        **_material_prop('bes_lightmap_uv', 'LightMap'),
     )
 
-    tex_diffuse_2: StringProperty(
-        name="Diffuse 2",
-        description="Secondary diffuse texture (blend layer)",
-        default=""
-    )
 
-    tex_diffuse_2_u_tile: BoolProperty(
-        name="U Tile",
-        description="Tile texture in U direction",
-        default=True
-    )
-
-    tex_diffuse_2_v_tile: BoolProperty(
-        name="V Tile",
-        description="Tile texture in V direction",
-        default=True
-    )
-
-    tex_diffuse_3: StringProperty(
-        name="Diffuse 3",
-        description="Third diffuse texture (blend layer)",
-        default=""
-    )
-
-    tex_diffuse_3_u_tile: BoolProperty(
-        name="U Tile",
-        description="Tile texture in U direction",
-        default=True
-    )
-
-    tex_diffuse_3_v_tile: BoolProperty(
-        name="V Tile",
-        description="Tile texture in V direction",
-        default=True
-    )
-
-    tex_environment_1: StringProperty(
-        name="Environment 1",
-        description="Primary environment/reflection map",
-        default=""
-    )
-
-    tex_environment_1_u_tile: BoolProperty(
-        name="U Tile",
-        description="Tile texture in U direction",
-        default=True
-    )
-
-    tex_environment_1_v_tile: BoolProperty(
-        name="V Tile",
-        description="Tile texture in V direction",
-        default=True
-    )
-
-    tex_environment_2: StringProperty(
-        name="Environment 2",
-        description="Secondary environment/reflection map",
-        default=""
-    )
-
-    tex_environment_2_u_tile: BoolProperty(
-        name="U Tile",
-        description="Tile texture in U direction",
-        default=True
-    )
-
-    tex_environment_2_v_tile: BoolProperty(
-        name="V Tile",
-        description="Tile texture in V direction",
-        default=True
-    )
-
-    tex_lightmap: StringProperty(
-        name="Lightmap",
-        description="Lightmap texture",
-        default=""
-    )
-
-    tex_lightmap_u_tile: BoolProperty(
-        name="U Tile",
-        description="Tile texture in U direction",
-        default=False
-    )
-
-    tex_lightmap_v_tile: BoolProperty(
-        name="V Tile",
-        description="Tile texture in V direction",
-        default=False
-    )
-
-    tex_lightmap_engine: StringProperty(
-        name="Lightmap Engine",
-        description="Engine-generated lightmap (runtime)",
-        default=""
-    )
-
-    tex_overlay_multi: StringProperty(
-        name="Overlay/Multi",
-        description="Overlay or multi-texture layer",
-        default=""
-    )
-
-    tex_overlay_multi_u_tile: BoolProperty(
-        name="U Tile",
-        description="Tile texture in U direction",
-        default=True
-    )
-
-    tex_overlay_multi_v_tile: BoolProperty(
-        name="V Tile",
-        description="Tile texture in V direction",
-        default=True
-    )
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # Water / Glass Properties
-    # ═══════════════════════════════════════════════════════════════════════════
-
-    is_water: BoolProperty(
-        name="Water Material",
-        description="Material uses water rendering (animated waves, reflections)",
-        default=False
-    )
-
-    is_glass: BoolProperty(
-        name="Glass Material",
-        description="Material uses glass rendering (refractive, breakable)",
-        default=False
-    )
-
-    water_env_blend: FloatProperty(
-        name="Environment Blend",
-        description="Blend factor between diffuse and environment reflection",
-        min=0.0, max=1.0,
-        default=0.5
-    )
-
-    water_alpha_angle: FloatProperty(
-        name="Alpha Angle",
-        description="Angle-dependent alpha for water/glass",
-        default=0.0
-    )
-
-    water_sharpness: FloatVectorProperty(
-        name="Sharpness",
-        description="Water wave sharpness (X, Y, Z)",
-        size=3,
-        default=(0.0, 0.0, 0.0)
-    )
-
-    water_shifting_xy: FloatVectorProperty(
-        name="Shifting XY",
-        description="Water shifting in world XY space",
-        size=2,
-        default=(0.0, 0.0)
-    )
-
-    water_shifting_uv: FloatVectorProperty(
-        name="Shifting UV",
-        description="Water shifting in UV texture space",
-        size=2,
-        default=(0.0, 0.0)
-    )
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # Shader Properties
-    # ═══════════════════════════════════════════════════════════════════════════
-
-    shader_type: EnumProperty(
-        name="Shader Type",
-        description="PteroMat shader type",
-        items=[
-            ('0', '#0 Default', 'Default rendering shader'),
-            ('1', '#1 Specular', 'Specular highlight shader'),
-            ('custom', 'Custom', 'Custom shader from file'),
-        ],
-        default='0'
-    )
-
-    shader_filename: StringProperty(
-        name="Shader File",
-        description="Custom shader filename (for type=Custom)",
-        subtype='FILE_PATH',
-        default=""
-    )
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # Advanced Properties
-    # ═══════════════════════════════════════════════════════════════════════════
-
-    self_illum_color: FloatVectorProperty(
-        name="Self-Illumination",
-        description="Self-illumination color (emissive)",
-        subtype='COLOR',
-        size=3,
-        min=0.0, max=1.0,
-        default=(0.0, 0.0, 0.0)
-    )
-
-    spec_level: IntProperty(
-        name="Specular Level",
-        description="Specular highlight intensity (0-100)",
-        min=0, max=100,
-        default=0
-    )
-
-    opacity_falloff: FloatProperty(
-        name="Opacity Falloff",
-        description="Opacity falloff for edge fading",
-        min=0.0, max=100.0,
-        default=0.0
-    )
-
-    surface_code: StringProperty(
-        name="Surface Code",
-        description="4-character surface type code",
-        maxlen=4,
-        default=""
-    )
+# '1' (Automatic) writes no Phy_colshp/Phy_misshp line, as the original 3ds Max
+# exporter does when physics is not set: most game files (about 4 in 5 of a
+# sample of 400) have no such line, and those that do always have both. The
+# engine then builds the collision from the faces' collision materials (or a
+# linked ^K object). Writing a line makes the object a physics object.
+AUTOMATIC_SHAPE_DESCRIPTION = 'No line written: collision from the collision material, as 3ds Max exports'
 
 
 class BESObjectProperties(bpy.types.PropertyGroup):
@@ -493,7 +356,7 @@ class BESObjectProperties(bpy.types.PropertyGroup):
         name="Player Collision",
         description="Collision shape for player/AI",
         items=[
-            ('1', 'None', 'No collision'),
+            ('1', 'Automatic', AUTOMATIC_SHAPE_DESCRIPTION),
             ('2', 'Linked', 'Use linked collision mesh'),
             ('3', 'Bounding Box', 'Use bounding box'),
             ('4', 'Render Faces', 'Use render mesh faces'),
@@ -502,20 +365,20 @@ class BESObjectProperties(bpy.types.PropertyGroup):
             ('7', 'Point', 'Single point collision'),
             ('8', 'Crazy Point', 'Extended point collision'),
         ],
-        default='4'
+        default='1'
     )
 
     phy_mis_shape: EnumProperty(
         name="Missile Collision",
         description="Collision shape for projectiles",
         items=[
-            ('1', 'None', 'No collision'),
+            ('1', 'Automatic', AUTOMATIC_SHAPE_DESCRIPTION),
             ('2', 'Linked', 'Use linked collision mesh'),
             ('3', 'Bounding Box', 'Use bounding box'),
             ('4', 'Render Faces', 'Use render mesh faces'),
             ('5', 'Bounding Sphere', 'Use bounding sphere'),
         ],
-        default='4'
+        default='1'
     )
 
     # Physics 2 - Dynamic objects
@@ -741,6 +604,8 @@ class BES_PT_material_main(bpy.types.Panel):
 
         # Material Type
         layout.prop(bes, "material_type")
+        if bes.material_type == 'standard':
+            layout.label(text="Only PteroMat exports the settings below", icon='INFO')
 
 
 class BES_PT_material_surface(bpy.types.Panel):
@@ -797,6 +662,11 @@ class BES_PT_material_rendering(bpy.types.Panel):
         layout.use_property_decorate = False
 
         layout.prop(bes, "transparency_type")
+        stored = context.material.get('bes_transparency_type')
+        imported = context.material.get('bes_render_ui_imported')
+        if (stored is not None and imported is not None and int(bes.transparency_type) == int(imported[0])
+                and int(stored) not in TRANSPARENCY_UI_VALUES):
+            layout.label(text=f"File value 0x{int(stored):X} is kept unless changed", icon='INFO')
 
         row = layout.row(heading="Options")
         row.prop(bes, "two_sided")
@@ -823,6 +693,10 @@ class BES_PT_material_colors(bpy.types.Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
 
+        # The PteroMat chunk has no colour, opacity or glossiness fields (only
+        # PteroLayer and Standard have them), so a PteroMat does not store these
+        if bes.material_type == 'pteromat':
+            layout.label(text="Not stored in PteroMat files", icon='INFO')
         layout.prop(bes, "diffuse_color")
         layout.prop(bes, "ambient_color")
         layout.prop(bes, "specular_color")
@@ -855,71 +729,10 @@ class BES_PT_material_vegetation(bpy.types.Panel):
         layout.prop(bes, "grow_type")
 
 
-class BES_PT_material_textures(bpy.types.Panel):
-    """BES Material Texture Slots"""
-    bl_label = "Textures"
-    bl_idname = "BES_PT_material_textures"
-    bl_space_type = 'PROPERTIES'
-    bl_region_type = 'WINDOW'
-    bl_context = "material"
-    bl_parent_id = "BES_PT_material_main"
-
-    @classmethod
-    def poll(cls, context):
-        mat = context.material
-        return mat is not None and hasattr(mat, 'bes') and mat.bes.material_type == 'pteromat'
-
-    def draw(self, context):
-        layout = self.layout
-        bes = context.material.bes
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-
-        # Helper function to draw a texture slot
-        def draw_texture_slot(layout, bes, prop_name, label, show_tiling=True):
-            box = layout.box()
-            row = box.row()
-            row.prop(bes, prop_name, text=label)
-            row.operator("bes.texture_browser", text="", icon='FILEBROWSER').target_property = prop_name
-
-            if show_tiling and getattr(bes, prop_name):
-                row = box.row(align=True)
-                row.prop(bes, f"{prop_name}_u_tile", text="U Tile", toggle=True)
-                row.prop(bes, f"{prop_name}_v_tile", text="V Tile", toggle=True)
-
-        # Diffuse textures
-        layout.label(text="Diffuse Textures:", icon='TEXTURE')
-        draw_texture_slot(layout, bes, "tex_diffuse_1", "Diffuse 1")
-        draw_texture_slot(layout, bes, "tex_diffuse_2", "Diffuse 2")
-        draw_texture_slot(layout, bes, "tex_diffuse_3", "Diffuse 3")
-
-        layout.separator()
-
-        # Environment textures
-        layout.label(text="Environment Maps:", icon='WORLD')
-        draw_texture_slot(layout, bes, "tex_environment_1", "Environment 1")
-        draw_texture_slot(layout, bes, "tex_environment_2", "Environment 2")
-
-        layout.separator()
-
-        # Lightmaps
-        layout.label(text="Lightmaps:", icon='LIGHT_SUN')
-        draw_texture_slot(layout, bes, "tex_lightmap", "Lightmap")
-        box = layout.box()
-        box.prop(bes, "tex_lightmap_engine", text="Lightmap Engine")
-        box.enabled = False  # Read-only, engine generates this
-
-        layout.separator()
-
-        # Overlay
-        layout.label(text="Overlay:", icon='IMAGE_BACKGROUND')
-        draw_texture_slot(layout, bes, "tex_overlay_multi", "Overlay/Multi")
-
-
-class BES_PT_material_water(bpy.types.Panel):
-    """BES Material Water/Glass Properties"""
-    bl_label = "Water & Glass"
-    bl_idname = "BES_PT_material_water"
+class BES_PT_material_lightmap(bpy.types.Panel):
+    """BES Material LightMap"""
+    bl_label = "LightMap"
+    bl_idname = "BES_PT_material_lightmap"
     bl_space_type = 'PROPERTIES'
     bl_region_type = 'WINDOW'
     bl_context = "material"
@@ -933,84 +746,29 @@ class BES_PT_material_water(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        bes = context.material.bes
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-
-        # Water properties
-        layout.prop(bes, "is_water")
-
-        if bes.is_water:
-            box = layout.box()
-            box.label(text="Water Properties:", icon='MOD_FLUIDSIM')
-            box.prop(bes, "water_env_blend")
-            box.prop(bes, "water_alpha_angle")
-            box.prop(bes, "water_sharpness")
-            box.prop(bes, "water_shifting_xy")
-            box.prop(bes, "water_shifting_uv")
-
-        layout.separator()
-
-        # Glass properties
-        layout.prop(bes, "is_glass")
-        if bes.is_glass:
-            box = layout.box()
-            box.label(text="Glass rendering enabled", icon='MOD_LATTICE')
-
-
-class BES_PT_material_shader(bpy.types.Panel):
-    """BES Material Shader Settings"""
-    bl_label = "Shader"
-    bl_idname = "BES_PT_material_shader"
-    bl_space_type = 'PROPERTIES'
-    bl_region_type = 'WINDOW'
-    bl_context = "material"
-    bl_parent_id = "BES_PT_material_main"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    @classmethod
-    def poll(cls, context):
         mat = context.material
-        return mat is not None and hasattr(mat, 'bes') and mat.bes.material_type == 'pteromat'
-
-    def draw(self, context):
-        layout = self.layout
-        bes = context.material.bes
+        bes = mat.bes
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        layout.prop(bes, "shader_type")
+        imported = _imported_lightmap(mat)
+        if imported and not bes.lightmap:
+            layout.label(text=f"Imported: {imported}", icon='IMAGE_DATA')
+        layout.prop(bes, "lightmap")
+        col = layout.column()
+        col.active = bool(bes.lightmap)
+        col.prop(bes, "lightmap_uv")
+        col.prop(bes, "lightmap_engine_lights")
 
-        if bes.shader_type == 'custom':
-            layout.prop(bes, "shader_filename")
 
-
-class BES_PT_material_advanced(bpy.types.Panel):
-    """BES Material Advanced Properties"""
-    bl_label = "Advanced"
-    bl_idname = "BES_PT_material_advanced"
-    bl_space_type = 'PROPERTIES'
-    bl_region_type = 'WINDOW'
-    bl_context = "material"
-    bl_parent_id = "BES_PT_material_main"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    @classmethod
-    def poll(cls, context):
-        mat = context.material
-        return mat is not None and hasattr(mat, 'bes') and mat.bes.material_type == 'pteromat'
-
-    def draw(self, context):
-        layout = self.layout
-        bes = context.material.bes
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-
-        layout.prop(bes, "self_illum_color")
-        layout.prop(bes, "spec_level")
-        layout.prop(bes, "opacity_falloff")
-        layout.separator()
-        layout.prop(bes, "surface_code")
+def _imported_lightmap(mat) -> str:
+    """File name of the lightmap an imported PteroMat came with, or ''."""
+    import json
+    try:
+        names = json.loads(mat.get('bes_texture_names', '{}'))
+    except (ValueError, TypeError):
+        return ''
+    return names.get('lightmap_engine') or names.get('lightmap') or ''
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1552,63 +1310,6 @@ class BES_OT_clear_properties(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class BES_OT_texture_browser(bpy.types.Operator):
-    """Browse textures from game directory"""
-    bl_idname = "bes.texture_browser"
-    bl_label = "Browse Textures"
-    bl_options = {'REGISTER'}
-
-    # Which property to set when texture is selected
-    target_property: StringProperty(
-        name="Target Property",
-        description="Property to set with selected texture",
-        default=""
-    )
-
-    # Filter for file selection
-    filter_glob: StringProperty(
-        default="*.tga;*.dds;*.bmp;*.TGA;*.DDS;*.BMP",
-        options={'HIDDEN'}
-    )
-
-    # Selected file
-    filepath: StringProperty(
-        subtype='FILE_PATH'
-    )
-
-    directory: StringProperty(
-        subtype='DIR_PATH'
-    )
-
-    def invoke(self, context, event):
-        # Get game path from addon preferences
-        from ..utils.texture_utils import get_game_texture_path
-
-        texture_path = get_game_texture_path()
-        if texture_path:
-            self.directory = texture_path
-
-        context.window_manager.fileselect_add(self)
-        return {'RUNNING_MODAL'}
-
-    def execute(self, context):
-        import os
-
-        if not self.filepath:
-            return {'CANCELLED'}
-
-        # Get just the filename
-        filename = os.path.basename(self.filepath)
-
-        # Set the property on the active material
-        mat = context.material
-        if mat and hasattr(mat, 'bes') and self.target_property:
-            setattr(mat.bes, self.target_property, filename)
-            self.report({'INFO'}, f"Set {self.target_property} to {filename}")
-
-        return {'FINISHED'}
-
-
 class BES_OT_validate_scene(bpy.types.Operator):
     """Validate scene for BES export"""
     bl_idname = "bes.validate_scene"
@@ -1765,10 +1466,7 @@ classes = [
     BES_PT_material_rendering,
     BES_PT_material_colors,
     BES_PT_material_vegetation,
-    BES_PT_material_textures,
-    BES_PT_material_water,
-    BES_PT_material_shader,
-    BES_PT_material_advanced,
+    BES_PT_material_lightmap,
 
     # Object Panels
     BES_PT_object_main,
@@ -1794,7 +1492,6 @@ classes = [
     BES_OT_sync_ui_to_props,
     BES_OT_acquire_properties,
     BES_OT_clear_properties,
-    BES_OT_texture_browser,
     BES_OT_validate_scene,
 ]
 

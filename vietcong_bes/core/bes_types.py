@@ -248,7 +248,9 @@ class BESPteroMat(BESMaterial):
     two_sided: bool = False
     faceted: bool = False  # Flat shading instead of smooth
     texture_flags: int = 0
-    collision_material: str = ''  # 2-char code
+    # 2-char code. '- ' is the game's "no collision"; an empty string (a
+    # zero field, only kept for imported files) makes the object solid
+    collision_material: str = '- '
     surface: str = ''  # 4-char surface code (e.g., "GRAS", "CONC", "WOOD")
     transparency_type: int = TransparencyType.OPAQUE
     vegetation_type: str = ''  # 2-char code

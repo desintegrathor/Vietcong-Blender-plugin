@@ -42,6 +42,7 @@ from ..core.constants import (
 from ..utils.math_utils import bes_to_blender_uv, bes_to_blender_coords
 from ..properties import parse_user_properties, apply_properties_to_object
 from ..core.surface_codes import code_from_field, normalize_code
+from ..core.uv_sets import MAIN_UV, pteromat_uv_names, uv_names_for, generic_uv_names
 
 
 def _show_collision_code(mat, code: str) -> None:
@@ -84,7 +85,8 @@ def _show_render_settings(mat, transparency_type: int, two_sided: bool, faceted:
         props.faceted = bool(faceted)
     except (AttributeError, TypeError, ValueError):
         return
-    mat['bes_render_ui_imported'] = [props.transparency_type, int(props.two_sided), int(props.faceted)]
+    # Stored as ints (ID property arrays cannot hold the enum's string value)
+    mat['bes_render_ui_imported'] = [int(props.transparency_type), int(props.two_sided), int(props.faceted)]
 
 
 def is_collision_object(name: str) -> bool:
@@ -252,6 +254,21 @@ class BESImporter:
         # Track object order for roundtrip export
         self._object_order = 0
 
+        # Model-space matrix of each imported node object (by pointer), as
+        # Blender holds it: the parent of the nodes imported after it
+        self._model_matrices: Dict[int, Matrix] = {}
+
+        # Keep the file's preview image for export (tied to the source file,
+        # so another model exported from the same scene does not take it)
+        scene = self.context.scene
+        if self.bes_file.preview is not None and self.bes_file.preview.pixels:
+            scene['bes_original_preview'] = base64.b64encode(bytes(self.bes_file.preview.pixels)).decode('ascii')
+            scene['bes_original_preview_source'] = self._source_name()
+        elif scene.get('bes_original_preview_source') == self._source_name():
+            for key in ('bes_original_preview', 'bes_original_preview_source'):
+                if key in scene:
+                    del scene[key]
+
         # Import scene hierarchy
         if self.bes_file.root_node:
             self._import_node(self.bes_file.root_node, None)
@@ -259,6 +276,10 @@ class BESImporter:
         # Import skeletal bone parts if this is a skeletal model
         if self.bes_file.skeleton:
             self._import_skeleton(self.bes_file.skeleton)
+
+    def _source_name(self) -> str:
+        """The imported file's name without extension ('bes_source_file')."""
+        return os.path.splitext(os.path.basename(self.bes_file.filepath or ''))[0]
 
     def _create_materials(self):
         """Create Blender materials from BES materials."""
@@ -378,9 +399,13 @@ class BESImporter:
             # Store texture_flags and texture names for roundtrip export
             mat['bes_texture_flags'] = bes_mat.texture_flags
             texture_names = {}
+            texture_coords = {}
             for tex_slot, tex in bes_mat.textures.items():
                 texture_names[tex_slot] = tex.filename
+                texture_coords[tex_slot] = tex.flags
             mat['bes_texture_names'] = json.dumps(texture_names)
+            # Coord words (tiling, mirroring, no-mipmap and any other bits) for byte-exact export
+            mat['bes_texture_coords'] = json.dumps(texture_coords)
 
             # Load diffuse texture (base layer)
             if 'diffuse_1' in bes_mat.textures:
@@ -852,10 +877,10 @@ class BESImporter:
             if parent_obj:
                 obj.parent = parent_obj
 
-            # Apply transform (BES stores LOCAL coordinates relative to parent)
-            # Use safe version to protect against zero scale (v0005 skeletal models)
-            if bes_node.transform:
-                self._apply_transform_safe(obj, bes_node.transform)
+            # Apply transform: the node matrix places the node-local vertices
+            # in model space (absolute for BES 0007+, relative to the parent
+            # before that). See _apply_node_transform.
+            self._apply_node_transform(obj, bes_node.transform, parent_obj)
 
             # Store BES properties
             if bes_node.properties:
@@ -900,7 +925,7 @@ class BESImporter:
             # Store object type info
             obj['bes_object_type'] = obj_type
             obj['bes_original_prefix'] = prefix
-            obj['bes_source_file'] = os.path.splitext(os.path.basename(self.bes_file.filepath or ''))[0]
+            obj['bes_source_file'] = self._source_name()
 
             # Store import order for roundtrip export
             obj['bes_import_order'] = self._object_order
@@ -985,6 +1010,29 @@ class BESImporter:
 
         return obj
 
+    def _uv_names_for_material(self, material_index: int, count: int) -> List[str]:
+        """UV map names for a mesh's `count` UV sets, recorded on its material.
+
+        A PteroMat's sets follow its texture groups (PTEROMAT_UV_ORDER); other
+        materials get generic names. The material keeps the list
+        ('bes_uv_layers') so the exporter writes the same sets back.
+        """
+        bes_mat = None
+        if 0 <= material_index < len(self.bes_file.materials):
+            bes_mat = self.bes_file.materials[material_index]
+        if count <= 0:
+            names = []
+        elif isinstance(bes_mat, BESPteroMat):
+            names = uv_names_for(pteromat_uv_names(bes_mat.texture_flags), count)
+        else:
+            names = generic_uv_names(count)
+        mat = self._materials.get(material_index)
+        if mat is not None:
+            stored = mat.get('bes_uv_layers')
+            if stored is None or len(json.loads(stored)) < len(names):
+                mat['bes_uv_layers'] = json.dumps(names)
+        return names
+
     def _create_mesh_object(self, bes_node: BESNode) -> bpy.types.Object:
         """Create Blender mesh object from BES node.
 
@@ -1000,10 +1048,12 @@ class BESImporter:
         # Combine all meshes in node
         all_verts = []
         all_faces = []
-        all_uvs = []
         face_materials = []
         vert_offset = 0
-        has_original_uvs = False  # Track if any mesh actually has UV data
+        # UV map name -> {vertex index: uv}; the maps are named after the
+        # material's UV set layout (core.uv_sets) so the exporter can write
+        # every set back in its place
+        uv_maps: Dict[str, Dict[int, tuple]] = {}
 
         for bes_mesh in bes_node.meshes:
             # Add vertices - use raw coordinates (no conversion needed)
@@ -1022,31 +1072,42 @@ class BESImporter:
 
             # Store UV data - handle both BESVertex (.uvs) and BESBoneVertex (.uv)
             if bes_mesh.vertices:
-                for vert in bes_mesh.vertices:
+                first = bes_mesh.vertices[0]
+                if isinstance(first, BESBoneVertex):
+                    names = [MAIN_UV]
+                else:
+                    count = len(first.uvs) if getattr(first, 'uvs', None) else 0
+                    names = self._uv_names_for_material(bes_mesh.material_index, count)
+                for name in names:
+                    uv_maps.setdefault(name, {})
+                for i, vert in enumerate(bes_mesh.vertices):
                     if isinstance(vert, BESBoneVertex):
-                        # BESBoneVertex has single .uv tuple
-                        all_uvs.append(bes_to_blender_uv(vert.uv))
-                        has_original_uvs = True
-                    elif hasattr(vert, 'uvs') and vert.uvs:
-                        # BESVertex has .uvs list
-                        all_uvs.append(bes_to_blender_uv(vert.uvs[0]))
-                        has_original_uvs = True
-                    else:
-                        all_uvs.append((0.0, 0.0))
+                        uv_maps[MAIN_UV][vert_offset + i] = bes_to_blender_uv(vert.uv)
+                    elif getattr(vert, 'uvs', None):
+                        for name, uv in zip(names, vert.uvs):
+                            uv_maps[name][vert_offset + i] = bes_to_blender_uv(uv)
 
             vert_offset += len(bes_mesh.vertices)
 
         # Build mesh
         mesh.from_pydata(all_verts, [], all_faces)
 
-        # Create UV layer only if original mesh had UV data
-        if has_original_uvs and all_uvs:
-            uv_layer = mesh.uv_layers.new(name='UVMap')
+        # Create UV layers only for UV data the file has (the main one first,
+        # so it is the active one)
+        ordered = sorted(uv_maps, key=lambda n: (n != MAIN_UV, list(uv_maps).index(n)))
+        for name in ordered:
+            values = uv_maps[name]
+            if not values:
+                continue
+            uv_layer = mesh.uv_layers.new(name=name)
             for poly in mesh.polygons:
                 for loop_idx in poly.loop_indices:
                     vert_idx = mesh.loops[loop_idx].vertex_index
-                    if vert_idx < len(all_uvs):
-                        uv_layer.data[loop_idx].uv = all_uvs[vert_idx]
+                    uv = values.get(vert_idx)
+                    if uv is not None:
+                        uv_layer.data[loop_idx].uv = uv
+        if mesh.uv_layers.get(MAIN_UV) is not None:
+            mesh.uv_layers.active = mesh.uv_layers[MAIN_UV]
 
         # Assign materials
         unique_mat_indices = list(set(face_materials))
@@ -1068,6 +1129,85 @@ class BESImporter:
         self.context.collection.objects.link(obj)
 
         return obj
+
+    def _matrices_are_absolute(self) -> bool:
+        """True when node matrices are in model space (BES 0007 and newer).
+
+        The game's loader (logs.dll BES_Load) takes the TRANSFORM matrix as
+        the node's absolute matrix from version 0007 on and computes the local
+        one as File * inverse(ParentWorld); for 0004-0006 the matrix is local
+        to the parent. Translation/rotation/scale are not used by the game.
+        """
+        header = self.bes_file.header
+        try:
+            return int(header.version) >= 7 if header else True
+        except (TypeError, ValueError):
+            return True
+
+    @staticmethod
+    def _transform_matrix(transform) -> Optional[Matrix]:
+        """Blender matrix of a BES transform: its 4x4 matrix (translation in
+        row 3, so transposed), or translation/rotation/scale when the matrix
+        is missing or singular (zero placeholder transforms of v0005 files)."""
+        if transform.matrix:
+            try:
+                m = Matrix([[transform.matrix[col][row] for col in range(4)] for row in range(4)])
+                if abs(m.to_3x3().determinant()) > 1e-12:
+                    return m
+            except (IndexError, TypeError, ValueError):
+                pass
+        scale = tuple(v if v != 0 else 1.0 for v in transform.scale)
+        return Matrix.LocRotScale(Vector(transform.translation),
+                                  Euler(transform.rotation, 'XYZ'), Vector(scale))
+
+    def _apply_node_transform(self, obj, transform, parent_obj) -> None:
+        """Place an imported node object.
+
+        The node's model-space matrix W is the file matrix (0007+) or the
+        parent's W times the file matrix (0004-0006). The object gets ordinary
+        Blender parenting (identity parent inverse) with basis = inverse of
+        the parent's model matrix times W, so it shows where the game draws
+        it and moves with its parent.
+
+        'bes_original_transform' keeps the file values and the model matrix
+        Blender ended up with; the exporter writes the original values back
+        while the object's model matrix is unchanged.
+        """
+        from ..core.bes_types import BESTransform
+
+        parent_model = Matrix.Identity(4)
+        if parent_obj is not None:
+            parent_model = self._model_matrices.get(parent_obj.as_pointer(), Matrix.Identity(4))
+        obj.matrix_parent_inverse.identity()
+
+        if not isinstance(transform, BESTransform):
+            # No TRANSFORM chunk: the node sits at its parent's place
+            obj.matrix_basis = Matrix.Identity(4)
+            self._model_matrices[obj.as_pointer()] = parent_model.copy()
+            obj['bes_original_transform'] = json.dumps({'none': True})
+            return
+
+        absolute = self._matrices_are_absolute()
+        file_matrix = self._transform_matrix(transform)
+        model = file_matrix if absolute else parent_model @ file_matrix
+        obj.matrix_basis = parent_model.inverted_safe() @ model
+        # Blender keeps loc/rot/scale only, so shear is lost: the parent of
+        # the next nodes is what Blender actually holds
+        actual = parent_model @ obj.matrix_basis
+        self._model_matrices[obj.as_pointer()] = actual
+
+        obj['bes_original_transform'] = json.dumps({
+            'trs': [list(transform.translation), list(transform.rotation), list(transform.scale)],
+            'matrix': transform.matrix,
+            'absolute': absolute,
+            # a local (0004-0006) matrix of a node whose parent sits at the
+            # model origin is also its absolute one
+            'parent_identity': all(abs(parent_model[r][c] - (r == c)) < 1e-9 for r in range(4) for c in range(4)),
+            # model matrix as written for this node (BES layout: translation in row 3)
+            'model': [[model[col][row] for col in range(4)] for row in range(4)],
+            # model matrix Blender holds after import (row-major Blender layout)
+            'blender_model': [list(row) for row in actual],
+        })
 
     def _apply_transform(self, obj, transform):
         """Apply BES transform to Blender object.

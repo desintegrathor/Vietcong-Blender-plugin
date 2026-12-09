@@ -8,11 +8,12 @@ Main export function that converts Blender scene to BES format.
 """
 
 import os
+import zlib
 import bpy
 import base64
 import json
 import struct
-from mathutils import Vector
+from mathutils import Matrix, Vector
 from typing import Dict, List, Optional, Set
 
 from ..core.skeleton_format import (
@@ -43,7 +44,10 @@ from ..core.bes_types import (
     BESBonePart,
     calculate_name_hash,
 )
-from ..core.surface_codes import field_for_code, is_code_set, normalize_code
+from ..core.surface_codes import NO_CODE, field_for_code, is_code_set, normalize_code
+from ..core.uv_sets import (
+    MAIN_UV, MULTI_UV, OVERLAY_UV, LIGHTMAP_UV, pteromat_uv_names,
+)
 from ..core.constants import (
     BES_MAGIC,
     BES_VERSION_8,
@@ -116,7 +120,7 @@ def _material_render_settings(mat) -> tuple:
             ui_value = None
         if ui_value is not None:
             if imported is not None:
-                if ui_transparency != imported[0]:
+                if int(ui_transparency) != int(imported[0]):
                     transparency = ui_value
             elif ui_value != TransparencyType.OPAQUE:
                 transparency = ui_value
@@ -153,7 +157,13 @@ def export_bes(context, filepath: str, **options) -> set:
     """
     try:
         exporter = BESExporter(context, filepath, options)
-        exporter.export()
+        try:
+            exporter.export()
+        finally:
+            # Non-fatal problems for the caller (the operator reports them)
+            sink = options.get('warnings')
+            if isinstance(sink, list):
+                sink.extend(exporter.warnings)
         return {'FINISHED'}
 
     except Exception as e:
@@ -185,6 +195,19 @@ class BESExporter:
 
         # Objects to export
         self._objects: List[bpy.types.Object] = []
+        # 'Scene Root' object written as the file's root node (model origin)
+        self._root_obj: Optional[bpy.types.Object] = None
+        # Nested objects imported by an older plugin version (see _is_legacy_import)
+        self._legacy_warned: Set[str] = set()
+        # Non-fatal problems, printed and available to the operator
+        self._warnings: List[str] = []
+        # Material name -> UV map names of its UV sets, in vertex order
+        self._material_uv_names: Dict[str, List[str]] = {}
+
+    @property
+    def warnings(self) -> List[str]:
+        """Non-fatal problems found during export."""
+        return list(self._warnings)
 
     def export(self):
         """Export the scene to BES file."""
@@ -196,6 +219,17 @@ class BESExporter:
 
         # Build BES file structure
         bes_file = self._build_bes_file()
+
+        if self._legacy_warned:
+            print("BES Export: objects imported by a plugin older than 1.3.0 were written with their "
+                  "location/rotation/scale as the absolute (model-space) transform, as that importer set "
+                  "them: " + ", ".join(sorted(self._legacy_warned)) + ". Re-import the BES file if they "
+                  "were re-parented or their parents moved.")
+        if self._legacy_warned:
+            self._warnings.append(f"{len(self._legacy_warned)} nested object(s) imported by a plugin older than "
+                                  f"1.3.0 were written from their location/rotation/scale (see console)")
+        for message in self._warnings:
+            print(f"BES Export warning: {message}")
 
         # Write to file
         write_bes_file(self.filepath, bes_file)
@@ -323,9 +357,13 @@ class BESExporter:
             )
 
         if mat_type == 'pteromat':
-            collision = mat.get('bes_collision_material', '')
+            # Imported materials keep their stored field (even an empty one) so
+            # they roundtrip; anything else without a code is written as '- ',
+            # the only value the game reads as "no collision" (any other value,
+            # zeros included, makes the object solid)
+            collision = mat.get('bes_collision_material', NO_CODE)
             if ui_code is not None:
-                collision = normalize_code(ui_code) if is_code_set(ui_code) else ''
+                collision = normalize_code(ui_code) if is_code_set(ui_code) else NO_CODE
             bes_mat = BESPteroMat(
                 name=mat.name,
                 index=len(self._materials),
@@ -383,13 +421,16 @@ class BESExporter:
                 bes_mat.texture_flags = mat['bes_texture_flags']
                 try:
                     texture_names = json.loads(mat['bes_texture_names'])
+                    coords = json.loads(mat.get('bes_texture_coords', '{}'))
                     for tex_slot, tex_filename in texture_names.items():
+                        coord = int(coords.get(tex_slot, 0))
                         bes_mat.textures[tex_slot] = BESTexture(
                             filename=tex_filename,
-                            u_tile=True,
-                            v_tile=True,
+                            u_tile=bool(coord & 0x01) if coord else True,
+                            v_tile=bool(coord & 0x02) if coord else True,
+                            flags=coord,
                         )
-                except (json.JSONDecodeError, ValueError):
+                except (json.JSONDecodeError, ValueError, TypeError):
                     pass
             elif mat.use_nodes:
                 # Fallback: find diffuse texture from shader nodes
@@ -402,6 +443,15 @@ class BESExporter:
                     )
                     bes_mat.texture_flags |= 0x010000  # DIFFUSE_1 flag
 
+            # Multitexture / Overlay / LightMap set in the BES panels (custom
+            # properties). Only those change an imported material's textures.
+            changed = self._add_layers(mat, bes_mat)
+            changed = self._add_lightmap(mat, bes_mat) or changed
+            if changed:
+                if mat.get('bes_multi_lightmap') and 'diffuse_2' in bes_mat.textures:
+                    self._key_lightmap(mat, bes_mat)
+                self._order_textures(bes_mat)
+            self._material_uv_names[mat.name] = self._uv_layout(mat, bes_mat, changed)
             return bes_mat
 
         else:
@@ -464,6 +514,115 @@ class BESExporter:
                         bes_mat.map_flags |= 0x001
 
             return bes_mat
+
+    # PteroMat texture flags of the two LightMap slots
+    _LIGHTMAP_FLAGS = {'lightmap': 0x080000, 'lightmap_engine': 0x400000}
+
+    # A PteroMat's Multitexture and Overlay: (custom property, texture flag, default UV map)
+    _LAYER_SLOTS = {'diffuse_2': ('bes_multi', 0x020000, MULTI_UV),
+                    'diffuse_3': ('bes_overlay', 0x040000, OVERLAY_UV)}
+    # The order the original exporter lists a PteroMat's textures in: their flag bits
+    _TEXTURE_ORDER = ('diffuse_1', 'diffuse_2', 'diffuse_3', 'lightmap', 'environment_1', 'environment_2',
+                      'lightmap_engine', 'overlay_multi')
+
+    def _add_layers(self, mat: bpy.types.Material, bes_mat: BESPteroMat) -> bool:
+        """The material's Multitexture and Overlay from custom properties.
+
+        'bes_multi' / 'bes_overlay': texture file; 'bes_multi_uv' /
+        'bes_overlay_uv': UV map it uses ('Multi' / 'Overlay' if not given);
+        'bes_multi_tile' / 'bes_overlay_tile': bit 0 tiles along u, bit 1
+        along v (3 if not given). In the game, Diffuse #2 (Multitexture) is
+        typically one large picture over the whole area and Diffuse #3
+        (Overlay) a picture with alpha laid over it. Each has its own UV set
+        in the vertex (PTEROMAT_UV_ORDER). Returns True if anything was set.
+        """
+        changed = False
+        for slot, (key, flag, _uv_default) in self._LAYER_SLOTS.items():
+            file = mat.get(key, '')
+            if not file:
+                continue
+            old = bes_mat.textures.get(slot)
+            tile = int(mat.get(key + '_tile', 3))
+            if old is not None and old.filename == file and (bes_mat.texture_flags & flag):
+                if old.flags == 0 or (old.flags & 0x03) == (tile & 0x03):
+                    continue  # unchanged imported texture: keep its coord word
+            bes_mat.textures[slot] = BESTexture(filename=file, u_tile=bool(tile & 1), v_tile=bool(tile & 2))
+            bes_mat.texture_flags |= flag
+            changed = True
+        return changed
+
+    def _order_textures(self, bes_mat: BESPteroMat):
+        """List the textures in their flags' order, as the original exporter
+        wrote them (the game's loader counts them from the flags)."""
+        rank = {slot: k for k, slot in enumerate(self._TEXTURE_ORDER)}
+        bes_mat.textures = dict(sorted(bes_mat.textures.items(), key=lambda kv: rank.get(kv[0], len(rank))))
+
+    def _add_lightmap(self, mat: bpy.types.Material, bes_mat: BESPteroMat) -> bool:
+        """The material's LightMap from the LightMap panel (custom property
+        'bes_lightmap', UV map 'bes_lightmap_uv').
+
+        'Apply Engine Lights' (default) writes the 'LightMap Engine Lights'
+        slot (0x400000), which the game draws multiplied with its vertex
+        light; plain 'LightMap' (0x080000) is read but not drawn by the game.
+        The loader counts a PteroMat's textures from these flags, so they
+        must match the list. Returns True if the material's textures changed.
+        """
+        lm_file = mat.get('bes_lightmap', '')
+        if not lm_file:
+            return False
+        slot = 'lightmap_engine' if mat.get('bes_lightmap_engine_lights', True) else 'lightmap'
+        old = bes_mat.textures.get(slot)
+        if old is not None and old.filename == lm_file and all(
+                other == slot or other not in bes_mat.textures for other in self._LIGHTMAP_FLAGS):
+            return False  # the imported lightmap, unchanged
+        for other, flag in self._LIGHTMAP_FLAGS.items():
+            bes_mat.textures.pop(other, None)
+            bes_mat.texture_flags &= ~flag
+        bes_mat.textures[slot] = BESTexture(filename=lm_file, u_tile=True, v_tile=True)
+        bes_mat.texture_flags |= self._LIGHTMAP_FLAGS[slot]
+        self._key_lightmap(mat, bes_mat)
+        return True
+
+    def _key_lightmap(self, mat: bpy.types.Material, bes_mat: BESPteroMat):
+        """Keep materials with different lightmaps apart in the game.
+
+        The renderer shares one material between all PteroMats it finds equal
+        (pd3d8.dll material list lookup): it compares flags, collision,
+        transparency, vegetation, the texture names and the diffuse texture's
+        coord word, but not the lightmap. Bits 8-15 of the diffuse coord word
+        are unused by the game files and only read by that comparison, so
+        they carry a number per lightmap: 'bes_lightmap_key' (1-255, set by
+        the bake), else one derived from the lightmap's name. Only called for
+        lightmaps set in Blender, never for unchanged imported materials.
+        """
+        diffuse = bes_mat.textures.get('diffuse_1')
+        lm = bes_mat.textures.get('lightmap_engine') or bes_mat.textures.get('lightmap')
+        if lm is None and mat.get('bes_multi_lightmap'):
+            # lightmap in the Multitexture (lights the Overlay too)
+            lm = bes_mat.textures.get('diffuse_2')
+        if diffuse is None or lm is None:
+            return
+        key = int(mat.get('bes_lightmap_key', 0)) & 0xFF or zlib.crc32(lm.filename.lower().encode()) % 255 + 1
+        coord = diffuse.flags or (0x01 << 16) | (0x01 if diffuse.u_tile else 0) | (0x02 if diffuse.v_tile else 0)
+        diffuse.flags = (coord & ~0xFF00) | (key << 8)
+
+    def _uv_layout(self, mat: bpy.types.Material, bes_mat: BESPteroMat, changed: bool) -> List[str]:
+        """UV map names of the material's UV sets, in vertex order
+        (PTEROMAT_UV_ORDER: Ground, Overlay, Multitexture, Environment,
+        LightMap). An imported material keeps the sets it was read with
+        unless its textures were changed in Blender."""
+        stored = mat.get('bes_uv_layers')
+        if stored and not changed:
+            try:
+                return list(json.loads(stored))
+            except (json.JSONDecodeError, ValueError, TypeError):
+                pass
+        custom = {
+            OVERLAY_UV: mat.get('bes_overlay_uv', OVERLAY_UV) if mat.get('bes_overlay') else OVERLAY_UV,
+            MULTI_UV: mat.get('bes_multi_uv', MULTI_UV) if mat.get('bes_multi') else MULTI_UV,
+            LIGHTMAP_UV: mat.get('bes_lightmap_uv', LIGHTMAP_UV) if mat.get('bes_lightmap') else LIGHTMAP_UV,
+        }
+        return [custom.get(name, name) for name in pteromat_uv_names(bes_mat.texture_flags)]
 
     def _find_diffuse_texture(self, mat: bpy.types.Material) -> Optional[str]:
         """Find diffuse texture filename from material nodes.
@@ -531,9 +690,10 @@ class BESExporter:
         )
         bes_file.is_skeletal = is_skeletal
 
-        # Note: Preview image only exists for version 0006 (rare)
-        # For all other versions (0004, 0005, 0007, 0008, 0010), there is no preview
-        # Preview will be None, and writer will skip it
+        # Preview image: the imported file's, when the exported objects come
+        # from that file (the writer writes zeros for versions that need one
+        # and skips it for 0004/0005 unless one is given)
+        bes_file.preview = self._original_preview()
 
         # Add materials
         bes_file.materials = self._materials
@@ -558,6 +718,22 @@ class BESExporter:
         )
 
         return bes_file
+
+    def _original_preview(self) -> Optional[BESPreview]:
+        """Preview stored at import ('bes_original_preview'), if an exported
+        object was imported from the same file."""
+        scene = self.context.scene
+        data = scene.get('bes_original_preview')
+        source = scene.get('bes_original_preview_source')
+        if not data or not source:
+            return None
+        sources = {o.get('bes_source_file') for o in self.context.scene.objects}
+        if source not in sources:
+            return None
+        try:
+            return BESPreview(pixels=base64.b64decode(data))
+        except (ValueError, TypeError):
+            return None
 
     def _find_bone_part_objects(self) -> List[bpy.types.Object]:
         """Find all objects that are bone parts.
@@ -824,6 +1000,106 @@ class BESExporter:
             matrix=bes_matrix,
         )
 
+    @staticmethod
+    def _is_legacy_import(obj: bpy.types.Object) -> bool:
+        """Imported by a plugin version before 1.3.0.
+
+        Those set location/rotation/scale straight from the file and parented
+        without compensation, so for BES 0007+ files the object's basis is the
+        file's absolute transform while Blender shows nested children at
+        parent * file. They have import markers but no
+        'bes_original_transform'.
+        """
+        if 'bes_original_transform' in obj:
+            return False
+        return 'bes_import_order' in obj or 'bes_original_matrix' in obj
+
+    def _model_matrix(self, obj: bpy.types.Object) -> Matrix:
+        """Model-space matrix of an exported object (Blender layout).
+
+        Computed from the parent chain and matrix_basis, not matrix_world:
+        matrix_world is only evaluated for visible objects and the importer
+        hides LOD levels and collision helpers. The 'Scene Root' object used
+        as the file's root is the model origin.
+        """
+        if obj == self._root_obj:
+            return Matrix.Identity(4)
+        if self._is_legacy_import(obj):
+            if obj.parent is not None and obj.parent != self._root_obj and obj.name not in self._legacy_warned:
+                self._legacy_warned.add(obj.name)
+            # The basis already is the file's model-space transform
+            return obj.matrix_basis.copy()
+        if obj.parent is None:
+            return obj.matrix_basis.copy()
+        return self._model_matrix(obj.parent) @ obj.matrix_parent_inverse @ obj.matrix_basis
+
+    @staticmethod
+    def _close(a, b, tol: float = 1e-4) -> bool:
+        return all(abs(x - y) <= tol * max(1.0, abs(y)) for ra, rb in zip(a, b) for x, y in zip(ra, rb))
+
+    @staticmethod
+    def _is_regular(bes_matrix) -> bool:
+        """False for singular (e.g. all-zero placeholder) matrices."""
+        try:
+            m = Matrix([[bes_matrix[col][row] for col in range(4)] for row in range(4)])
+            return abs(m.to_3x3().determinant()) > 1e-12
+        except (IndexError, TypeError, ValueError):
+            return False
+
+    def _node_transform(self, obj: bpy.types.Object) -> Optional[BESTransform]:
+        """BES transform of a regular node: its model-space matrix (the game
+        reads the matrix; BES 0007+ matrices are absolute) and the matching
+        translation/rotation/scale.
+
+        An imported node whose model matrix is unchanged gets its original
+        file values back, so imported files roundtrip exactly.
+        """
+        model = self._model_matrix(obj)
+
+        original = obj.get('bes_original_transform')
+        if original:
+            try:
+                original = json.loads(original)
+                if original.get('none'):
+                    # The file had no transform for this node: keep it that
+                    # way while the object is not moved from its parent
+                    if self._close(obj.matrix_basis, Matrix.Identity(4), 1e-6):
+                        return None
+                    raise KeyError('moved')
+                if self._close(model, original['blender_model']):
+                    trs = [tuple(v) for v in original['trs']]
+                    verbatim = original.get('absolute', True) or original.get('parent_identity', False)
+                    if verbatim and original.get('matrix') and self._is_regular(original['matrix']):
+                        return BESTransform(translation=trs[0], rotation=trs[1], scale=trs[2],
+                                            matrix=original['matrix'])
+                    # The file was local to the parent (0004-0006): write the
+                    # model matrix it described
+                    bes_matrix = original['model']
+                    m = Matrix([[bes_matrix[col][row] for col in range(4)] for row in range(4)])
+                    loc, quat, sca = m.decompose()
+                    return BESTransform(translation=tuple(loc), rotation=tuple(quat.to_euler('XYZ')),
+                                        scale=tuple(sca), matrix=bes_matrix)
+            except (json.JSONDecodeError, ValueError, KeyError, TypeError, IndexError):
+                pass
+        elif self._is_legacy_import(obj) and 'bes_original_matrix' in obj:
+            try:
+                bes_matrix = json.loads(obj['bes_original_matrix'])
+                m = Matrix([[bes_matrix[col][row] for col in range(4)] for row in range(4)])
+                if self._close(model, m):
+                    return BESTransform(translation=tuple(obj.location), rotation=tuple(obj.rotation_euler),
+                                        scale=tuple(obj.scale), matrix=bes_matrix)
+            except (json.JSONDecodeError, ValueError, TypeError, IndexError):
+                pass
+
+        # BES matrices have the translation in row 3: the transpose of Blender's layout
+        bes_matrix = [[model[col][row] for col in range(4)] for row in range(4)]
+        if obj.parent is None and obj.rotation_mode == 'XYZ' and self._close(model, obj.matrix_basis, 1e-6):
+            translation, rotation, scale = tuple(obj.location), tuple(obj.rotation_euler), tuple(obj.scale)
+        else:
+            loc, quat, sca = model.decompose()
+            translation, rotation, scale = tuple(loc), tuple(quat.to_euler('XYZ')), tuple(sca)
+        return BESTransform(translation=translation, rotation=rotation, scale=scale, matrix=bes_matrix)
+
     def _build_regular_model(self, bes_file: BESFile):
         """Build BES file structure for regular (non-skeletal) model.
 
@@ -838,6 +1114,7 @@ class BESExporter:
             # Re-imported scene: "Scene Root" is the only top-level object
             # Use it as root and export its children
             scene_root_obj = root_candidates[0]
+            self._root_obj = scene_root_obj
             bes_file.root_node = BESNode(
                 name="Scene Root",
                 name_hash=calculate_name_hash("Scene Root"),
@@ -924,28 +1201,8 @@ class BESExporter:
             name_hash=calculate_name_hash(export_name),
         )
 
-        # Set transform
-        # NOTE: Use raw coordinates without conversion to match importer behavior
-        # The importer uses raw BES coords for location/rotation/scale
-
-        # Use original BES matrix if available (for roundtrip), otherwise compute from Blender
-        if 'bes_original_matrix' in obj:
-            try:
-                bes_matrix = json.loads(obj['bes_original_matrix'])
-            except (json.JSONDecodeError, ValueError):
-                bes_matrix = [[obj.matrix_local[col][row] for col in range(4)] for row in range(4)]
-        else:
-            # BES stores matrices column-major (translation in column 3)
-            # Blender Matrix is indexed [row][col] but stores column-major internally
-            # We need to transpose to get the correct layout for BES
-            bes_matrix = [[obj.matrix_local[col][row] for col in range(4)] for row in range(4)]
-
-        node.transform = BESTransform(
-            translation=tuple(obj.location),
-            rotation=tuple(obj.rotation_euler),
-            scale=tuple(obj.scale),
-            matrix=bes_matrix,
-        )
+        # Set transform: absolute (model-space) matrix, as BES 0008 stores it
+        node.transform = self._node_transform(obj)
 
         # Convert mesh data - one mesh per material
         if obj.type == 'MESH' and obj.data:
@@ -1162,8 +1419,13 @@ class BESExporter:
         bm.to_mesh(mesh_data)
         bm.free()
 
-        # Get UV layer
+        # Main UV layer: the active one, unless that is one of the extra UV
+        # sets (a bake makes the lightmap's active), then the first other one
+        extra_names = {n for names in self._material_uv_names.values() for n in names[1:]}
+        extra_names.update({LIGHTMAP_UV, MULTI_UV, OVERLAY_UV})
         uv_layer = mesh_data.uv_layers.active
+        if uv_layer is not None and uv_layer.name in extra_names:
+            uv_layer = next((l for l in mesh_data.uv_layers if l.name not in extra_names), uv_layer)
 
         # Calculate loop triangles
         mesh_data.calc_loop_triangles()
@@ -1193,6 +1455,10 @@ class BESExporter:
 
             bes_mesh = BESMesh(material_index=bes_mat_index)
 
+            # UV sets of this material, in vertex order: the main layer, then
+            # the extra sets (Overlay, Multitexture, Environment, LightMap)
+            mat_layers = self._uv_layers_for(obj, mesh_data, uv_layer, blender_mat_idx)
+
             # Map: (original_vert_idx, uv_tuple) -> new_vert_idx for this mesh
             vertex_map: Dict[tuple, int] = {}
 
@@ -1208,12 +1474,10 @@ class BESExporter:
                     normal = tuple(vert.normal)
 
                     # Get UV (or empty if no UV layer)
-                    if uv_layer:
-                        uv = uv_layer.data[loop_idx].uv
-                        bes_uv = blender_to_bes_uv(tuple(uv))
-                        # Round UV for comparison (avoid floating point issues)
-                        uv_key = (round(bes_uv[0], 6), round(bes_uv[1], 6))
-                        uvs_list = [bes_uv]
+                    if mat_layers:
+                        uvs_list = [blender_to_bes_uv(tuple(layer.data[loop_idx].uv)) for layer in mat_layers]
+                        # Round UVs for comparison (avoid floating point issues)
+                        uv_key = tuple(round(c, 6) for uv in uvs_list for c in uv)
                     else:
                         # No UV layer means no UVs in original mesh - preserve this
                         uv_key = None
@@ -1248,6 +1512,44 @@ class BESExporter:
         eval_obj.to_mesh_clear()
 
         return result
+
+    def _uv_layers_for(self, obj, mesh_data, main_layer, blender_mat_idx: int) -> list:
+        """UV layers written for the faces of one material, in vertex order.
+
+        A UV map the material needs but the mesh lacks is replaced by the main
+        one, with a warning, so the vertex layout still matches the texture
+        flags and the export does not fail.
+        """
+        if main_layer is None:
+            return []
+        mat = None
+        if blender_mat_idx < len(mesh_data.materials):
+            mat = mesh_data.materials[blender_mat_idx]
+        names = None
+        if mat is not None:
+            names = self._material_uv_names.get(mat.name)
+            if names is None and mat.get('bes_uv_layers') is not None:
+                try:
+                    names = list(json.loads(mat['bes_uv_layers']))
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    names = None
+        if not names:
+            # New materials, and imported ones read without UVs: the main layer
+            # (as earlier versions wrote) unless the import had none
+            if mat is not None and mat.get('bes_uv_layers') is not None and names == []:
+                return []
+            return [main_layer]
+        layers = [main_layer]
+        for name in names[1:]:
+            layer = mesh_data.uv_layers.get(name)
+            if layer is None:
+                message = (f"{obj.name}: material '{mat.name}' needs UV map '{name}', which the mesh "
+                           f"does not have; the main UV map was written in its place")
+                if message not in self._warnings:
+                    self._warnings.append(message)
+                layer = main_layer
+            layers.append(layer)
+        return layers
 
     def _convert_properties(self, obj: bpy.types.Object) -> str:
         """Convert object custom properties to INI format.
@@ -1291,6 +1593,8 @@ class BESExporter:
             'bes_lod_distance',
             'bes_import_order',
             'bes_original_matrix',
+            'bes_original_transform',
+            'bes_source_file',
             'bes_collision_chunk',
             # Bone part related
             'bes_is_bone_part',
