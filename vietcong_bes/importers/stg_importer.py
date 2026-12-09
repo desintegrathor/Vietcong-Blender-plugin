@@ -17,9 +17,11 @@ from ..core.stg_parser import read_stg_file, STGAnimation, STGBoneTrack
 from ..core.sto_parser import read_sto_file, STOAnimation
 from ..core.skeleton_format import OTHER_SLOT, channel_layout, slot_for_name
 from ..core.anim_math import (
-    DEFAULT_SKELETON_SCALE, engine_to_armature_quat, local_to_pose_basis,
+    DEFAULT_SKELETON_SCALE, IDENTITY, engine_to_bind_relative, local_to_pose_basis,
     quat_conj, quat_rotate, stream_to_skeleton_position,
 )
+from ..utils.action_utils import action_fcurves, assign_action, set_linear_keys
+from ..utils.bone_order import bind_rotations, bvh_bone_order
 
 
 def import_stg(context, filepath: str, armature: bpy.types.Object = None, **options) -> set:
@@ -142,6 +144,8 @@ class STGImporter:
         self.stg_anim = stg_anim
         self.armature = armature
         self.options = options
+        # Bind pose of the hands and the animals (identity for characters)
+        self._bind = bind_rotations(armature)
 
     def import_animation(self):
         """Import animation data to armature."""
@@ -150,16 +154,31 @@ class STGImporter:
         # Get animation name from filename
         anim_name = os.path.splitext(os.path.basename(self.stg_anim.filename))[0]
 
-        # Create or get action
+        # A new action for the armature (with its slot in Blender 4.4+)
         action = bpy.data.actions.new(name=anim_name)
-        self.armature.animation_data_create()
-        self.armature.animation_data.action = action
+        assign_action(self.armature, action)
+        fcurves = action_fcurves(self.armature, action, create=True)
 
         # Set scene FPS from the STG header (+0x08 is frames per second).
         # Non-integer rates (12.5) use fps_base; the exact value is kept on the
         # action for re-export.
         set_scene_fps(self.context.scene, self.stg_anim.fps)
         action['bes_stg_fps'] = float(self.stg_anim.fps)
+        # The file's index entries in order: partial-body animations repeat the
+        # chain's root (the chest before each arm, 42 of the 417 in
+        # G/CHARACTERS/ANIMS) with the same values; the exporter writes the same
+        # entries back while the animated bones are still these
+        action['bes_stg_slots'] = [int(t.bone_index) for t in self.stg_anim.bone_tracks]
+        # Old format (weapons in the hands, animals): entries are numbered
+        # 0, 1, 2, ... in BVH channel order instead of named slots
+        action['bes_stg_format'] = self.stg_anim.format
+        old_format_bones = None
+        if self.stg_anim.format == 'STGI':
+            old_format_bones = bvh_bone_order(self.armature)
+            if len(old_format_bones) != len(self.stg_anim.bone_tracks):
+                print(f"Warning: the animation moves {len(self.stg_anim.bone_tracks)} bones, "
+                      f"armature '{self.armature.name}' has {len(old_format_bones)} animated bones "
+                      f"(an animation of another model?)")
 
         # Set frame range
         self.context.scene.frame_start = 0
@@ -169,18 +188,23 @@ class STGImporter:
         # earlier one, like the engine blend at weight 1)
         for track in self.stg_anim.bone_tracks:
             # Find matching bone in armature
-            pose_bone = self._find_pose_bone_for_index(track.bone_index)
+            if old_format_bones is not None:
+                if track.bone_index >= len(old_format_bones):
+                    continue
+                pose_bone = self.armature.pose.bones[old_format_bones[track.bone_index]]
+            else:
+                pose_bone = self._find_pose_bone_for_index(track.bone_index)
             if pose_bone is None:
                 print(f"Warning: No bone found for index {track.bone_index}")
                 continue
 
             # Import position keyframes (engine: offset added to the bind offset)
             if track.has_position and track.positions:
-                self._import_position_track(pose_bone, track.positions, action)
+                self._import_position_track(pose_bone, track.positions, fcurves)
 
             # Import rotation keyframes
             if track.has_rotation and track.rotations:
-                self._import_rotation_track(pose_bone, track.rotations, action)
+                self._import_rotation_track(pose_bone, track.rotations, fcurves)
 
     def _find_pose_bone_for_index(self, bone_index: int) -> Optional[bpy.types.PoseBone]:
         """Find the pose bone for an engine slot.
@@ -214,7 +238,7 @@ class STGImporter:
         return float(self.armature.get('bes_skeleton_scale', DEFAULT_SKELETON_SCALE))
 
     def _import_position_track(self, pose_bone: bpy.types.PoseBone,
-                               positions: List[tuple], action: bpy.types.Action):
+                               positions: List[tuple], fcurves):
         """Import position keyframes.
 
         The engine (PoseNode::Evaluate 0x10105ea0) adds the stream triplet,
@@ -224,7 +248,7 @@ class STGImporter:
         Args:
             pose_bone: Target pose bone
             positions: List of raw STG (x, y, z) triplets
-            action: Blender action
+            fcurves: F-curves of the armature in the action (utils/action_utils.py)
         """
         data_path = f'pose.bones["{pose_bone.name}"].location'
         rest_q = self._rest_quaternion(pose_bone)
@@ -235,17 +259,10 @@ class STGImporter:
                   for pos in positions]
 
         for i in range(3):
-            # Find or create F-curve (avoid duplicates)
-            fcurve = action.fcurves.find(data_path=data_path, index=i)
-            if not fcurve:
-                fcurve = action.fcurves.new(data_path=data_path, index=i)
-
-            for frame, value in enumerate(values):
-                keyframe = fcurve.keyframe_points.insert(frame, value[i])
-                keyframe.interpolation = 'LINEAR'
+            set_linear_keys(fcurves, data_path, i, [value[i] for value in values])
 
     def _import_rotation_track(self, pose_bone: bpy.types.PoseBone,
-                               rotations: List[tuple], action: bpy.types.Action):
+                               rotations: List[tuple], fcurves):
         """Import rotation keyframes.
 
         Engine quaternions are local rotations in skeleton axes with the
@@ -255,18 +272,19 @@ class STGImporter:
         Args:
             pose_bone: Target pose bone
             rotations: List of (w, x, y, z) engine quaternions
-            action: Blender action
+            fcurves: F-curves of the armature in the action (utils/action_utils.py)
         """
         # Set rotation mode to quaternion
         pose_bone.rotation_mode = 'QUATERNION'
 
         data_path = f'pose.bones["{pose_bone.name}"].rotation_quaternion'
         rest_q = self._rest_quaternion(pose_bone)
+        bind = self._bind.get(pose_bone.name, (IDENTITY, IDENTITY))
 
         values = []
         previous = None
         for rot in rotations:
-            q = local_to_pose_basis(engine_to_armature_quat(rot), rest_q)
+            q = local_to_pose_basis(engine_to_bind_relative(rot, *bind), rest_q)
             # Keep the sign continuous so Blender's linear curves do not flip
             if previous is not None and sum(a * b for a, b in zip(q, previous)) < 0.0:
                 q = tuple(-c for c in q)
@@ -275,14 +293,7 @@ class STGImporter:
 
         # Create F-curves for W, X, Y, Z
         for i in range(4):
-            # Find or create F-curve (avoid duplicates)
-            fcurve = action.fcurves.find(data_path=data_path, index=i)
-            if not fcurve:
-                fcurve = action.fcurves.new(data_path=data_path, index=i)
-
-            for frame, value in enumerate(values):
-                keyframe = fcurve.keyframe_points.insert(frame, value[i])
-                keyframe.interpolation = 'LINEAR'
+            set_linear_keys(fcurves, data_path, i, [value[i] for value in values])
 
     def import_events(self, sto_anim: STOAnimation):
         """Import animation events as markers.

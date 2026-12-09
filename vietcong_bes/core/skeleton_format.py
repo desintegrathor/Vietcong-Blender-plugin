@@ -17,8 +17,11 @@ Layout from the byte-matched logs.dll skeletal chunk reader Fn1008f8d0
     u32 kids, u32 name_len, name, u32 record_count, f32 offset[3] (parent
     relative, unscaled), u32 channel[6] (posX, posY, posZ, rotX, rotY, rotZ;
     1-based scalar position in the BVH frame, 0 = not animated),
-    f32 matrix1[16], f32 matrix2[16] (row-major D3D; matrix2 is the world bind
-    transform of the bone), record_count skin records, kids child chunks
+    f32 matrix1[16], f32 matrix2[16] (row-major D3D; matrix1 is the bone's
+    local rotation in the bind pose, matrix2 the parent's world rotation in it
+    with the bone's own world head as translation; identity rotations for the
+    characters, a pose for the hands and the animals, see
+    anim_math.engine_to_bind_relative), record_count skin records, kids child chunks
     (0x52 bones, 0x54 bone collision).
 
 Skin record:

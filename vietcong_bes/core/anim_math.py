@@ -13,8 +13,9 @@ Sources (byte-matched logs.dll reconstruction):
   (BVH Y-up stream into the Z-up skeleton/mesh space).
 
 Blender armature space equals the skeleton/mesh space of the BES file
-(the importer uses raw coordinates), so only the rotation convention and the
-rest orientation of each Blender bone have to be converted.
+(the importer uses raw coordinates), so only the rotation convention, the
+bind pose of the skeleton (engine_to_bind_relative) and the rest
+orientation of each Blender bone have to be converted.
 """
 
 import math
@@ -117,11 +118,68 @@ def armature_to_engine_quat(q: Sequence[float]) -> Quat:
     return quat_conj(q) if ENGINE_QUAT_IS_TRANSPOSED else tuple(q)
 
 
-def local_to_pose_basis(q_local: Sequence[float], rest_q: Sequence[float]) -> Quat:
-    """Armature-axis local rotation -> Blender pose bone rotation_quaternion.
+def matrix3_to_quat(m: Sequence[float]) -> Quat:
+    """Quaternion (w, x, y, z) of the rotation in a row-major 4x4 (16 floats)
+    or 3x3 (9 floats) BES matrix, normalized.
 
-    The engine bind pose has no rotation (0x52 matrices carry translation
-    only), so basis = rest^-1 * local * rest, rest = bone.matrix_local rotation.
+    A 0x52 bind matrix stores the engine rotation the same way an engine
+    quaternion builds its matrix: the root of AGQ_KRYSA.BES has matrix1 rows
+    (1 0 0)(0 0 -1)(0 1 0), the matrix of EulerQuaternion(0, 270, 0), which
+    is the root channel of the animal's animations.
+    """
+    if len(m) >= 16:
+        r = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]]
+    else:
+        r = [[m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]]
+    trace = r[0][0] + r[1][1] + r[2][2]
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        q = (0.25 * s, (r[2][1] - r[1][2]) / s, (r[0][2] - r[2][0]) / s, (r[1][0] - r[0][1]) / s)
+    elif r[0][0] > r[1][1] and r[0][0] > r[2][2]:
+        s = math.sqrt(1.0 + r[0][0] - r[1][1] - r[2][2]) * 2.0
+        q = ((r[2][1] - r[1][2]) / s, 0.25 * s, (r[0][1] + r[1][0]) / s, (r[0][2] + r[2][0]) / s)
+    elif r[1][1] > r[2][2]:
+        s = math.sqrt(1.0 + r[1][1] - r[0][0] - r[2][2]) * 2.0
+        q = ((r[0][2] - r[2][0]) / s, (r[0][1] + r[1][0]) / s, 0.25 * s, (r[1][2] + r[2][1]) / s)
+    else:
+        s = math.sqrt(1.0 + r[2][2] - r[0][0] - r[1][1]) * 2.0
+        q = ((r[1][0] - r[0][1]) / s, (r[0][2] + r[2][0]) / s, (r[1][2] + r[2][1]) / s, 0.25 * s)
+    return quat_normalize(q)
+
+
+IDENTITY: Quat = (1.0, 0.0, 0.0, 0.0)
+
+
+def engine_to_bind_relative(q: Sequence[float], bind_local: Sequence[float] = IDENTITY,
+                            bind_parent: Sequence[float] = IDENTITY) -> Quat:
+    """Engine channel rotation of a bone -> its rotation away from the bind
+    pose, as a column-vector rotation in armature axes.
+
+    A channel is the bone's whole local rotation (PoseNode::Evaluate:
+    rot(node) = q * rot(parent)); the skinned mesh was made in the bind pose,
+    whose local rotation is matrix1 of the bone (bind_local) under the parent's
+    world bind rotation matrix2 (bind_parent), both as engine quaternions
+    (matrix3_to_quat). The characters' bind is all identity, so this is
+    engine_to_armature_quat(q) for them; the hands and the animals were bound
+    in a pose ("bez animace.bvh", "Kostra ruk.bvh").
+    """
+    parent = engine_to_armature_quat(bind_parent)
+    relative = quat_mul(engine_to_armature_quat(q), quat_conj(engine_to_armature_quat(bind_local)))
+    return quat_mul(quat_mul(parent, relative), quat_conj(parent))
+
+
+def bind_relative_to_engine(local: Sequence[float], bind_local: Sequence[float] = IDENTITY,
+                            bind_parent: Sequence[float] = IDENTITY) -> Quat:
+    """Exact inverse of engine_to_bind_relative."""
+    parent = engine_to_armature_quat(bind_parent)
+    relative = quat_mul(quat_mul(quat_conj(parent), local), parent)
+    return armature_to_engine_quat(quat_mul(relative, engine_to_armature_quat(bind_local)))
+
+
+def local_to_pose_basis(q_local: Sequence[float], rest_q: Sequence[float]) -> Quat:
+    """Armature-axis rotation away from the bind pose -> Blender pose bone
+    rotation_quaternion: basis = rest^-1 * local * rest, rest =
+    bone.matrix_local rotation (the Blender bone's own display orientation).
     """
     return quat_mul(quat_mul(quat_conj(rest_q), q_local), rest_q)
 

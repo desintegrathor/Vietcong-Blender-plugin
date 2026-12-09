@@ -31,6 +31,19 @@ Data size formula: bone_indices_size + num_components * (4 * frame_count + 1)
 
 Euler angles are converted to quaternions in-engine by EulerQuaternion
 (logs.dll 0x1008d2a0), see core/anim_math.py.
+
+Old format (magic "STGI", logs.dll 0x101078d0; the first-person weapon
+animations of the hands, the animals and the claymore trap):
+- Header (20 bytes): magic "STGI", version uint32 (0 or 1), frame count
+  uint32, values per frame uint32, SECONDS per frame float (the stream keeps
+  1.0 / value as its rate).
+- Frame data: per frame the values of one BVH frame: the root position
+  triplet, then one Euler triplet (degrees, same order as above) per animated
+  bone. The engine numbers the entries 0, 1, 2, ... (the root takes the
+  position and the first rotation); they are the bones in the order of their
+  BVH channel numbers in the BES skeleton (chunk 0x52), which is how the
+  game's own skeletons and the files line up (HANDS_US.BES: 39 animated bones,
+  120 values = 3 + 39 * 3).
 """
 
 import struct
@@ -63,8 +76,9 @@ class STGBoneTrack:
 class STGAnimation:
     """Parsed STG animation data."""
     filename: str = ''
+    format: str = 'STG'  # 'STG' (magic STG\xFF) or 'STGI' (old format)
     version: int = 1
-    fps: float = 25.0  # Header +0x08 (frames per second)
+    fps: float = 25.0  # Header +0x08 (frames per second; STGI stores 1 / fps)
     frame_count: int = 0
     bone_tracks: List[STGBoneTrack] = field(default_factory=list)
 
@@ -214,15 +228,46 @@ class STGParser:
         return anim
 
     def _parse_old_format(self, anim: STGAnimation) -> STGAnimation:
-        """Parse old STG format (STGI magic)."""
-        # Old format has different structure
-        # For now, just read basic info
-        anim.version = 0
+        """Parse the old STG format (STGI magic), as logs.dll 0x101078d0.
 
-        # TODO: Implement old format parsing if needed
-        # Based on IDA: calls sub_101078D0
+        Track i is engine entry i: the root (position and rotation) first,
+        then one rotation per animated bone in BVH channel order; bone_index
+        holds that entry number, not a named slot.
+        """
+        anim.format = 'STGI'
+        anim.version = self._reader.read_uint32()
+        if anim.version > 1:
+            raise ValueError(f"Unsupported STGI version: {anim.version}")
+        anim.frame_count = self._reader.read_uint32()
+        values = self._reader.read_uint32()
+        seconds_per_frame = self._reader.read_float()
+        anim.fps = 1.0 / seconds_per_frame if seconds_per_frame > 0 else 25.0
+        if values < 3:
+            raise ValueError(f"STGI frame with {values} values, the root position needs 3")
+        rotations = (values - 3) // 3
+        if (values - 3) % 3:
+            print(f"Warning: {(values - 3) % 3} values per frame left over in {self.filepath}")
 
-        raise NotImplementedError("Old STG format (STGI) not yet implemented")
+        tracks = [STGBoneTrack(bone_index=i, has_rotation=True) for i in range(rotations)]
+        if tracks:
+            tracks[0].has_position = True
+
+        data = self._reader.read(4 * values * anim.frame_count)
+        if len(data) < 4 * values * anim.frame_count:
+            raise ValueError(f"STGI file ends early: {len(data)} bytes of frame data, "
+                             f"{4 * values * anim.frame_count} expected")
+        frame_format = '<%df' % values
+        for frame in range(anim.frame_count):
+            row = struct.unpack_from(frame_format, data, 4 * values * frame)
+            if tracks:
+                tracks[0].positions.append(tuple(row[0:3]))
+            for i, track in enumerate(tracks):
+                triplet = tuple(row[3 + 3 * i:6 + 3 * i])
+                track.eulers.append(triplet)
+                track.rotations.append(euler_to_quaternion(*triplet))
+
+        anim.bone_tracks = tracks
+        return anim
 
 
 def read_stg_file(filepath: str, node_layouts: Optional[Dict[int, List[int]]] = None) -> STGAnimation:

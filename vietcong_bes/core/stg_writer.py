@@ -27,6 +27,7 @@ class STGWriter:
     """Writer for STG animation files."""
 
     MAGIC = b'STG\xFF'
+    MAGIC_OLD = b'STGI'
 
     def __init__(self, anim: STGAnimation):
         """Initialize writer.
@@ -46,6 +47,44 @@ class STGWriter:
             self._write_to_file(f)
 
     def _write_to_file(self, f):
+        if self.anim.format == 'STGI':
+            self._write_old_format(f)
+        else:
+            self._write_new_format(f)
+
+    def _write_old_format(self, f):
+        """Old format (STGI, read by logs.dll 0x101078d0).
+
+        The tracks are the engine entries 0, 1, 2, ... in order: the first one
+        is the root and gives the position triplet, every track one Euler
+        triplet. A missing key is written as the bind pose (zeros).
+        """
+        tracks = sorted(self.anim.bone_tracks, key=lambda t: t.bone_index)
+        if [t.bone_index for t in tracks] != list(range(len(tracks))):
+            raise ValueError("STGI entries must be numbered 0, 1, 2, ... without gaps")
+        values = 3 + 3 * len(tracks)
+        seconds_per_frame = 1.0 / self.anim.fps if self.anim.fps > 0 else 0.04
+
+        f.write(self.MAGIC_OLD)
+        f.write(struct.pack('<IIIf', self.anim.version, self.anim.frame_count, values,
+                            seconds_per_frame))
+        eulers = [self._track_eulers(t) for t in tracks]
+        root = tracks[0] if tracks else None
+        frame_format = '<%df' % values
+        for frame_idx in range(self.anim.frame_count):
+            row = []
+            if root is not None and root.has_position and frame_idx < len(root.positions):
+                row.extend(root.positions[frame_idx])
+            else:
+                row.extend((0.0, 0.0, 0.0))
+            for values_of_track in eulers:
+                if frame_idx < len(values_of_track):
+                    row.extend(values_of_track[frame_idx])
+                else:
+                    row.extend((0.0, 0.0, 0.0))
+            f.write(struct.pack(frame_format, *row))
+
+    def _write_new_format(self, f):
         """Write animation data to file object.
 
         One index entry per track, in track order. Each entry writes its own

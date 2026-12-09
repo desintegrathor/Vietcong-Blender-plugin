@@ -275,9 +275,12 @@ class BESExporter:
                 if mat:
                     materials_set.add(mat)
 
+        # Every child, empties included: _convert_object exports all descendants
+        # of an exported object, so a mesh under an empty under an empty is
+        # written too and its materials must be in the list (otherwise its
+        # faces end up without a material)
         for child in obj.children:
-            if child in self._objects or child.type == 'MESH':
-                self._collect_materials_recursive(child, materials_set)
+            self._collect_materials_recursive(child, materials_set)
 
     def _create_bes_material(self, mat: bpy.types.Material) -> BESMaterial:
         """Create BES material from Blender material.

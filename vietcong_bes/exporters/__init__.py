@@ -84,9 +84,24 @@ class EXPORT_OT_stg(bpy.types.Operator, ExportHelper):
         default=True,
     )
 
+    stg_format: bpy.props.EnumProperty(
+        name="Format",
+        description="Which STG format to write",
+        items=[
+            ('AUTO', "Automatic",
+             "The imported file's format; else the new format for characters (bones named "
+             "Hips, Chest, ...) and the old one for imported hands and animal skeletons"),
+            ('STG', "New (characters)", "STG with named bone slots, for character skeletons"),
+            ('STGI', "Old (hands, animals)",
+             "STGI: every animated bone in the skeleton's BVH channel order, as the "
+             "game's weapon, animal and trap animations"),
+        ],
+        default='AUTO',
+    )
+
     def execute(self, context):
         from .stg_exporter import export_stg
-        return export_stg(context, self.filepath)
+        return export_stg(context, self.filepath, stg_format=self.stg_format)
 
     @classmethod
     def poll(cls, context):
